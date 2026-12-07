@@ -1,0 +1,483 @@
+/**
+ * SceneVault — AI refinement: prompt building, generation through
+ * SillyTavern's current connection, response parsing, safety validation and
+ * association of AI-written reasons with programmatically detected changes.
+ */
+
+import { normalizeForMatch } from './util.js';
+
+export const DEFAULT_SYSTEM_PROMPT = `あなたは熟練した小説・ロールプレイ文章の編集者です。ユーザーとAIキャラクターのやり取りから切り出された「シーン」を推敲します。
+
+推敲の原則:
+- 各メッセージの話者・視点・人称・口調・キャラクター性・出来事の事実関係を保つ。
+- 原文の言語で書く。改行、*アクション*、「台詞」、Markdown、HTML などの書式は原文の流儀を保つ。
+- 冗長さを削り、描写の具体性・リズム・自然さを高める。ただし原文の良さや意図は損なわない。
+- 変更が不要な箇所は無理に変えない。`;
+
+export const DEFAULT_AUTO_GUIDE = '文章表現、描写、構成、テンポ、自然さを総合的に見直し、シーン全体の完成度を高めてください。誤字脱字・不自然な言い回し・重複表現の修正、情景や感情の描写の補強、文のリズムの調整を含みます。';
+
+const FORMAT_RULES = `## 出力形式（厳守）
+推敲対象（target="yes"）のメッセージだけを、次の形式で順番に出力してください。target="no" のメッセージは文脈として読むだけで、出力に含めないでください。
+メッセージの統合・分割・追加・削除はしないでください。
+
+<revised id="メッセージ番号">
+推敲後のメッセージ本文（全文）
+</revised>
+
+すべての推敲対象を出力したら、最後に変更点を一覧にしてください。細かい変更もできるだけ個別に記載してください。
+
+<changes>
+<change id="メッセージ番号">
+<before>変更前の該当箇所（原文から一字一句そのまま抜き出す。追加のみの場合は空）</before>
+<after>変更後の該当箇所（推敲後の本文から一字一句そのまま抜き出す。削除のみの場合は空）</after>
+<reason>具体的な変更理由（日本語）</reason>
+</change>
+</changes>
+
+上記の形式以外の前置き・説明・コードブロックは出力しないでください。`;
+
+/**
+ * Builds the system + user prompt.
+ * @param {object} p
+ * @param {any} p.scene
+ * @param {Record<string,string>} p.texts     current texts (the base of the refinement)
+ * @param {string[]} p.targetIds
+ * @param {'auto'|'instruction'} p.method
+ * @param {string} p.instruction
+ * @param {{systemPrompt?: string, autoGuide?: string}} p.settings
+ */
+export function buildPrompt({ scene, texts, targetIds, method, instruction, settings = {} }) {
+    const target = new Set(targetIds);
+    const total = scene.messages.length;
+    const isAll = targetIds.length === total;
+    const speakers = [...new Set(scene.messages.map((m) => m.name).filter(Boolean))];
+
+    const systemPrompt = `${(settings.systemPrompt || DEFAULT_SYSTEM_PROMPT).trim()}\n\n${FORMAT_RULES}`;
+
+    const lines = [];
+    lines.push(`# シーン「${scene.title}」`);
+    if (speakers.length) lines.push(`登場する話者: ${speakers.join('、')}`);
+    lines.push('');
+    lines.push('# 推敲方針');
+    if (method === 'instruction') {
+        lines.push('ユーザーから次の指示がありました。この指示に沿って推敲してください。');
+        lines.push('"""');
+        lines.push(instruction.trim());
+        lines.push('"""');
+    } else {
+        lines.push((settings.autoGuide || DEFAULT_AUTO_GUIDE).trim());
+    }
+    lines.push('');
+    lines.push('# 推敲対象');
+    if (isAll) {
+        lines.push(`シーン全体（全${total}件のメッセージ）を推敲してください。`);
+    } else {
+        const nums = scene.messages.map((m, i) => (target.has(m.id) ? i + 1 : null)).filter(Boolean);
+        lines.push(`メッセージ番号 ${nums.join(', ')} のみを推敲してください（${nums.length}/${total}件）。`);
+        lines.push('それ以外のメッセージは前後の文脈として参照するだけで、変更も出力もしないでください。');
+    }
+    lines.push('');
+    lines.push('# シーン本文');
+    lines.push('<scene>');
+    scene.messages.forEach((m, i) => {
+        const role = m.role === 'user' ? 'user' : m.role === 'system' ? 'narrator' : 'character';
+        const name = (m.name || role).replace(/"/g, '\'');
+        lines.push(`<msg id="${i + 1}" speaker="${name}" role="${role}" target="${target.has(m.id) ? 'yes' : 'no'}">`);
+        lines.push(texts[m.id] ?? '');
+        lines.push('</msg>');
+    });
+    lines.push('</scene>');
+    lines.push('');
+    lines.push('指定の出力形式で回答してください。');
+
+    return { systemPrompt, prompt: lines.join('\n') };
+}
+
+/** Rough token estimate good enough for warnings (CJK ≈ 1 token / char). */
+export function estimateTokens(text) {
+    const cjk = (text.match(/[　-鿿豈-﫿＀-￯]/g) ?? []).length;
+    const rest = text.length - cjk;
+    return Math.ceil(cjk * 1.1 + rest / 3.6);
+}
+
+/**
+ * Picks the response length for a request.
+ * @param {number} setting   0 = automatic
+ * @param {number} cap
+ * @param {string} targetText
+ */
+export function pickResponseLength(setting, cap, targetText) {
+    if (setting > 0) return setting;
+    const est = estimateTokens(targetText);
+    return Math.min(cap || 8192, Math.max(1024, Math.ceil(est * 1.6) + 800));
+}
+
+export class GenerationCancelled extends Error {
+    constructor() {
+        super('推敲を中断しました');
+        this.name = 'GenerationCancelled';
+    }
+}
+
+/**
+ * Calls SillyTavern's current AI connection (main API) without any chat
+ * context, supporting both the old positional and the new object signature.
+ * @param {{systemPrompt: string, prompt: string, responseLength: number|null, signal: AbortSignal}} p
+ */
+export async function callModel({ systemPrompt, prompt, responseLength, signal }) {
+    const ctx = globalThis.SillyTavern?.getContext?.();
+    if (!ctx || typeof ctx.generateRaw !== 'function') {
+        throw new Error('SillyTavern の生成APIが見つかりません');
+    }
+    if (ctx.onlineStatus === 'no_connection') {
+        throw new Error('AIに接続されていません。SillyTavernでAPI接続を確認してください。');
+    }
+    const fn = ctx.generateRaw;
+    const length = responseLength && responseLength > 0 ? responseLength : null;
+    const useObject = fn.length < 2;
+    const request = useObject
+        ? fn({ prompt, systemPrompt, responseLength: length, trimNames: false })
+        : fn(prompt, null, false, false, systemPrompt, length);
+
+    let onAbort;
+    const aborted = new Promise((_, reject) => {
+        onAbort = () => reject(new GenerationCancelled());
+        if (signal?.aborted) onAbort();
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+        const result = await Promise.race([request, aborted]);
+        if (signal?.aborted) throw new GenerationCancelled();
+        return typeof result === 'string' ? result : String(result ?? '');
+    } finally {
+        signal?.removeEventListener('abort', onAbort);
+        request.catch(() => { });
+    }
+}
+
+/**
+ * Asks SillyTavern to abort the in-flight raw generation.
+ *
+ * SillyTavern only exposes this through the GENERATION_STOPPED event, which
+ * other features also listen to (group auto-mode, chat streaming). To avoid
+ * side effects the event is only sent while the chat itself is idle and not a
+ * group chat; otherwise the pending result is simply discarded by callModel.
+ * @returns {boolean} whether a stop request was sent
+ */
+export function requestStop() {
+    try {
+        const ctx = globalThis.SillyTavern?.getContext?.();
+        const types = ctx?.eventTypes ?? ctx?.event_types;
+        if (!ctx?.eventSource || !types?.GENERATION_STOPPED) return false;
+        const stopBtn = document.getElementById('mes_stop');
+        const chatBusy = Boolean(ctx.streamingProcessor) || (stopBtn && getComputedStyle(stopBtn).display !== 'none');
+        if (chatBusy || ctx.groupId) return false;
+        ctx.eventSource.emit(types.GENERATION_STOPPED);
+        return true;
+    } catch (e) {
+        console.warn('[SceneVault] stop request failed', e);
+        return false;
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Response parsing                                                          */
+/* ------------------------------------------------------------------------ */
+
+const decodeEntities = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+
+function stripReasoning(text) {
+    return String(text ?? '')
+        .replace(/<(think|thinking|reasoning)>[\s\S]*?<\/\1>/gi, '')
+        .replace(/^[\s\S]*?<\/(think|thinking)>/i, (m) => (/<revised/i.test(m) ? m : ''));
+}
+
+function cleanBody(body) {
+    return body.replace(/^[ \t]*\r?\n/, '').replace(/\r?\n[ \t]*$/, '');
+}
+
+function innerTag(block, tag) {
+    const m = block.match(new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'i'));
+    return m ? cleanBody(m[1]).trim() : '';
+}
+
+/**
+ * @typedef {Object} ParsedChange
+ * @property {number|null} num
+ * @property {string} before
+ * @property {string} after
+ * @property {string} reason
+ */
+
+/**
+ * Parses the model output.
+ * @param {string} raw
+ * @returns {{revised: Map<number,string>, truncated: number[], changes: ParsedChange[], hasChangesBlock: boolean}}
+ */
+export function parseResponse(raw) {
+    const text = stripReasoning(raw);
+    const revised = new Map();
+    const closed = new Set();
+
+    const re = /<revised\s+id\s*=\s*["'“”]?\s*(\d+)\s*["'“”]?\s*>([\s\S]*?)<\/revised\s*>/gi;
+    let m;
+    while ((m = re.exec(text))) {
+        const num = Number(m[1]);
+        revised.set(num, cleanBody(m[2]));
+        closed.add(num);
+    }
+
+    const truncated = [];
+    const openRe = /<revised\s+id\s*=\s*["'“”]?\s*(\d+)/gi;
+    while ((m = openRe.exec(text))) {
+        const num = Number(m[1]);
+        if (!closed.has(num)) truncated.push(num);
+    }
+
+    const changes = [];
+    const changesMatch = text.match(/<changes>([\s\S]*?)(?:<\/changes>|$)/i);
+    const changeArea = changesMatch ? changesMatch[1] : text;
+    const changeRe = /<change(?:\s+id\s*=\s*["'“”]?\s*(\d+)\s*["'“”]?)?\s*>([\s\S]*?)<\/change\s*>/gi;
+    while ((m = changeRe.exec(changeArea))) {
+        const block = m[2];
+        const change = {
+            num: m[1] ? Number(m[1]) : null,
+            before: innerTag(block, 'before'),
+            after: innerTag(block, 'after'),
+            reason: innerTag(block, 'reason'),
+        };
+        if (change.reason || change.before || change.after) changes.push(change);
+    }
+
+    if (!revised.size) {
+        const json = tryParseJson(text);
+        if (json) return json;
+    }
+
+    return { revised, truncated, changes, hasChangesBlock: Boolean(changesMatch) };
+}
+
+/** Fallback for models that insist on answering in JSON. */
+function tryParseJson(text) {
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start < 0 || end <= start) return null;
+    try {
+        const data = JSON.parse(text.slice(start, end + 1));
+        const list = data.messages ?? data.revised ?? [];
+        if (!Array.isArray(list) || !list.length) return null;
+        const revised = new Map();
+        for (const item of list) {
+            const num = Number(item.id ?? item.number);
+            if (Number.isFinite(num) && typeof (item.text ?? item.content) === 'string') {
+                revised.set(num, item.text ?? item.content);
+            }
+        }
+        const changes = (Array.isArray(data.changes) ? data.changes : []).map((c) => ({
+            num: c.id != null ? Number(c.id) : null,
+            before: String(c.before ?? ''),
+            after: String(c.after ?? ''),
+            reason: String(c.reason ?? ''),
+        }));
+        return revised.size ? { revised, truncated: [], changes, hasChangesBlock: changes.length > 0 } : null;
+    } catch {
+        return null;
+    }
+}
+
+/** Keeps the original's leading/trailing whitespace convention. */
+function alignEdges(original, revised) {
+    const lead = original.match(/^\s*/)[0];
+    const trail = original.match(/\s*$/)[0];
+    return lead + revised.trim() + trail;
+}
+
+/**
+ * Applies a parsed result to the base texts. Only target messages can change;
+ * the result is verified before being returned.
+ * @returns {{texts: Record<string,string>, changedIds: string[], warnings: string[], changes: any[]}}
+ */
+export function applyResult({ scene, baseTexts, targetIds, parsed }) {
+    const target = new Set(targetIds);
+    const texts = { ...baseTexts };
+    const warnings = [];
+    const seen = new Set();
+
+    for (const [num, body] of parsed.revised) {
+        const msg = scene.messages[num - 1];
+        if (!msg) {
+            warnings.push(`存在しないメッセージ番号 ${num} の出力を無視しました。`);
+            continue;
+        }
+        if (!target.has(msg.id)) {
+            warnings.push(`対象外のメッセージ #${num} の出力を無視しました（変更していません）。`);
+            continue;
+        }
+        const original = baseTexts[msg.id] ?? '';
+        if (!body.trim() && original.trim()) {
+            warnings.push(`メッセージ #${num} の出力が空だったため、元の文章を維持しました。`);
+            continue;
+        }
+        texts[msg.id] = original.trim() ? alignEdges(original, body) : body;
+        seen.add(msg.id);
+    }
+
+    scene.messages.forEach((msg, i) => {
+        if (!target.has(msg.id) || seen.has(msg.id)) return;
+        if (parsed.truncated.includes(i + 1)) {
+            warnings.push(`メッセージ #${i + 1} の出力が途中で途切れたため、元の文章を維持しました。応答トークン上限を増やしてください。`);
+        } else {
+            warnings.push(`メッセージ #${i + 1} の推敲結果が出力されなかったため、元の文章を維持しました。`);
+        }
+    });
+
+    // Safety: verify that nothing outside the target set changed.
+    for (const msg of scene.messages) {
+        if (!target.has(msg.id) && texts[msg.id] !== baseTexts[msg.id]) {
+            throw new Error('検証エラー: 推敲対象外のメッセージに変更が検出されたため、結果を破棄しました。');
+        }
+    }
+
+    const changedIds = scene.messages.map((m) => m.id).filter((id) => texts[id] !== baseTexts[id]);
+    const changes = parsed.changes.map((c) => ({
+        messageId: c.num != null ? scene.messages[c.num - 1]?.id ?? null : null,
+        before: c.before,
+        after: c.after,
+        reason: c.reason,
+    })).filter((c) => !c.messageId || target.has(c.messageId));
+
+    return { texts, changedIds, warnings, changes };
+}
+
+/* ------------------------------------------------------------------------ */
+/* Reason association                                                        */
+/* ------------------------------------------------------------------------ */
+
+function occurrences(haystack, needle) {
+    const out = [];
+    if (!needle) return out;
+    let i = haystack.indexOf(needle);
+    while (i >= 0 && out.length < 50) {
+        out.push(i);
+        i = haystack.indexOf(needle, i + 1);
+    }
+    return out;
+}
+
+function rangesOverlap(aStart, aEnd, bStart, bEnd) {
+    if (aStart === aEnd) return aStart >= bStart && aStart <= bEnd;
+    return aStart < bEnd && bStart < aEnd;
+}
+
+function bigrams(s) {
+    const set = new Set();
+    for (let i = 0; i < s.length - 1; i++) set.add(s.slice(i, i + 2));
+    if (s.length === 1) set.add(s);
+    return set;
+}
+
+function similarity(a, b) {
+    if (!a || !b) return 0;
+    const A = bigrams(a);
+    const B = bigrams(b);
+    let inter = 0;
+    for (const x of A) if (B.has(x)) inter++;
+    return (2 * inter) / (A.size + B.size || 1);
+}
+
+/**
+ * Finds the AI change entry that best explains a detected hunk.
+ * @param {import('./diff.js').Hunk} hunk
+ * @param {string} oldText
+ * @param {string} newText
+ * @param {Array<{messageId:string|null,before:string,after:string,reason:string}>} candidates
+ * @returns {{change: any, score: number}|null}
+ */
+export function findReason(hunk, oldText, newText, candidates) {
+    let best = null;
+    const nIns = normalizeForMatch(hunk.ins);
+    const nDel = normalizeForMatch(hunk.del);
+    for (const c of candidates) {
+        let score = 0;
+        const after = c.after?.trim();
+        const before = c.before?.trim();
+        if (after) {
+            for (const p of occurrences(newText, after)) {
+                if (rangesOverlap(hunk.newStart, hunk.newEnd, p, p + after.length)) {
+                    score = Math.max(score, 10);
+                    break;
+                }
+            }
+        }
+        if (before) {
+            for (const p of occurrences(oldText, before)) {
+                if (rangesOverlap(hunk.oldStart, hunk.oldEnd, p, p + before.length)) {
+                    score = Math.max(score, score >= 10 ? 14 : 10);
+                    break;
+                }
+            }
+        }
+        if (score === 0) {
+            const nA = normalizeForMatch(after);
+            const nB = normalizeForMatch(before);
+            if (nIns && nA && (nA.includes(nIns) || nIns.includes(nA))) score += 5;
+            if (nDel && nB && (nB.includes(nDel) || nDel.includes(nB))) score += 5;
+            if (score === 0) {
+                const sim = Math.max(similarity(nIns, nA), similarity(nDel, nB));
+                if (sim >= 0.5) score = 2 + sim;
+            }
+        }
+        if (score <= 0) continue;
+        const specificity = (after?.length ?? 0) + (before?.length ?? 0);
+        if (!best || score > best.score || (score === best.score && specificity < best.specificity)) {
+            best = { change: c, score, specificity };
+        }
+    }
+    return best;
+}
+
+/**
+ * Returns every AI change entry that explains a hunk. A hunk can span several
+ * AI edits (e.g. two adjacent phrases), so all positional matches are kept;
+ * if none matches by position the best fuzzy match is used.
+ * @returns {any[]}
+ */
+export function findReasons(hunk, oldText, newText, candidates) {
+    const positional = [];
+    for (const c of candidates) {
+        const r = findReason(hunk, oldText, newText, [c]);
+        if (r && r.score >= 10) positional.push(r);
+    }
+    if (positional.length) {
+        return positional
+            .map((r) => r.change)
+            .sort((a, b) => positionOf(newText, a.after, oldText, a.before) - positionOf(newText, b.after, oldText, b.before));
+    }
+    const best = findReason(hunk, oldText, newText, candidates);
+    return best ? [best.change] : [];
+}
+
+function positionOf(newText, after, oldText, before) {
+    const p = after ? newText.indexOf(after) : -1;
+    if (p >= 0) return p;
+    const q = before ? oldText.indexOf(before) : -1;
+    return q >= 0 ? q : Number.MAX_SAFE_INTEGER;
+}
+
+/**
+ * Counts how many hunks of a refinement could be explained by AI reasons.
+ * @param {Array<{messageId:string, hunks: any[], oldText:string, newText:string}>} perMessage
+ * @param {any[]} changes
+ */
+export function reasonCoverage(perMessage, changes) {
+    let total = 0;
+    let matched = 0;
+    for (const pm of perMessage) {
+        const cands = changes.filter((c) => !c.messageId || c.messageId === pm.messageId);
+        for (const h of pm.hunks) {
+            total++;
+            if (findReason(h, pm.oldText, pm.newText, cands)) matched++;
+        }
+    }
+    return { total, matched };
+}

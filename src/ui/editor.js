@@ -1,0 +1,1180 @@
+/**
+ * SceneVault — scene editor: manual editing, AI refinement, diff review,
+ * change reasons, version history and export, all from one screen.
+ */
+
+import { h, icon, button, iconButton, toggleSwitch, segmented, toast, confirmDialog, openDialog, openPopover, closePopover, openMenu, checkControl } from './dom.js';
+import { computeHunks, revertHunk } from '../diff.js';
+import { buildPrompt, callModel, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, pickResponseLength, estimateTokens, GenerationCancelled } from '../ai.js';
+import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
+import { formatDate, formatRelative, truncate, debounce } from '../util.js';
+
+const KIND_LABELS = { replace: '置換', insert: '追加', delete: '削除' };
+const METHOD_LABELS = { auto: '自動改善', instruction: '自由指示' };
+
+export class EditorView {
+    /**
+     * @param {import('./app.js').SceneVaultApp} app
+     * @param {import('../model.js').SceneSession} session
+     */
+    constructor(app, session) {
+        this.app = app;
+        this.session = session;
+        this.settings = app.deps.settings;
+        this.state = {
+            diffOn: this.settings.diffDefault !== false,
+            baseRef: this.settings.diffBase === 'original' ? 'original' : 'prev',
+            viewRef: 'draft',
+            targetMode: 'all',
+            selected: new Set(session.ids),
+            lastChecked: null,
+            method: 'auto',
+            instruction: '',
+            sideTab: 'refine',
+            sideOpen: false,
+            running: false,
+            editingId: null,
+            hunkCursor: -1,
+            lastResult: null,
+        };
+        this.cards = new Map();
+        this.diffs = new Map();
+        this.diffCache = new Map();
+        this.hunkList = [];
+        this.renderToken = 0;
+        this.abort = null;
+        this.renderHistoryDebounced = debounce(() => this.renderHistory(), 400);
+        this.el = this.build();
+        this.unsubSave = session.onSaveState(() => this.renderSaveState());
+    }
+
+    get scene() {
+        return this.session.scene;
+    }
+
+    get isViewingDraft() {
+        return this.state.viewRef === 'draft';
+    }
+
+    /* -------------------------------------------------------------------- */
+    /* Skeleton                                                              */
+    /* -------------------------------------------------------------------- */
+
+    build() {
+        // --- top bar
+        this.titleInput = h('input.sv-title-input', { type: 'text', value: this.scene.title, 'aria-label': 'シーンのタイトル', maxlength: 200 });
+        this.titleInput.addEventListener('change', () => this.saveTitle());
+        this.titleInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !e.isComposing) this.titleInput.blur();
+        });
+        this.tagsEl = h('div.sv-editor__tags');
+        this.saveStatusEl = h('button.sv-save-status', { type: 'button', onclick: () => this.retrySave() });
+
+        const topbar = h('header.sv-topbar.sv-editor__topbar', null,
+            iconButton('fa-arrow-left', 'ライブラリへ戻る', () => this.app.backToLibrary(), 'sv-topbar__back'),
+            h('div.sv-editor__titlewrap', null, this.titleInput, this.tagsEl),
+            h('div.sv-topbar__spacer'),
+            this.saveStatusEl,
+            button('書き出し', { icon: 'fa-file-export', title: 'TXT / Markdown で書き出す', onClick: () => this.exportCurrent() }),
+            iconButton('fa-sliders', 'AI推敲・履歴パネル', () => this.toggleSide(), 'sv-editor__sidetoggle'),
+            iconButton('fa-xmark', '閉じる', () => this.app.close(), 'sv-topbar__close'),
+        );
+
+        // --- toolbar
+        this.diffSwitch = toggleSwitch('差分表示', this.state.diffOn, (on) => {
+            this.state.diffOn = on;
+            this.state.editingId = null;
+            this.settings.diffDefault = on;
+            this.app.deps.saveSettings();
+            this.render();
+        }, '変更箇所の色分け表示を切り替え');
+        this.baseSelect = h('select.sv-select.sv-select--sm', { 'aria-label': '比較対象' });
+        this.baseSelect.addEventListener('change', () => {
+            this.state.baseRef = this.baseSelect.value;
+            if (this.baseSelect.value === 'original' || this.baseSelect.value === 'prev') {
+                this.settings.diffBase = this.baseSelect.value;
+                this.app.deps.saveSettings();
+            }
+            this.render();
+        });
+        this.viewSelect = h('select.sv-select.sv-select--sm', { 'aria-label': '表示する本文' });
+        this.viewSelect.addEventListener('change', () => this.setView(this.viewSelect.value));
+        this.navCounter = h('span.sv-nav__count', { 'aria-live': 'polite' });
+        this.navPrev = iconButton('fa-chevron-up', '前の変更 (Alt+↑)', () => this.navigate(-1));
+        this.navNext = iconButton('fa-chevron-down', '次の変更 (Alt+↓)', () => this.navigate(1));
+
+        const toolbar = h('div.sv-editor__toolbar', null,
+            this.diffSwitch,
+            h('label.sv-tool', null, h('span.sv-tool__label', null, '比較対象'), this.baseSelect),
+            h('span.sv-tool__arrow', null, icon('fa-arrow-right')),
+            h('label.sv-tool', null, h('span.sv-tool__label', null, '表示'), this.viewSelect),
+            h('div.sv-nav', null, this.navPrev, this.navCounter, this.navNext),
+            h('div.sv-legend', { 'aria-hidden': 'true' },
+                h('span.sv-legend__item.sv-legend__item--replace', null, '置換'),
+                h('span.sv-legend__item.sv-legend__item--insert', null, '追加'),
+                h('span.sv-legend__item.sv-legend__item--delete', null, icon('fa-delete-left'), '削除'),
+            ),
+        );
+
+        // --- main
+        this.bannerEl = h('div.sv-banner', { hidden: true });
+        this.summaryEl = h('div.sv-diffsummary', { hidden: true });
+        this.listEl = h('div.sv-msglist');
+        this.mainEl = h('main.sv-editor__main', null, this.bannerEl, this.summaryEl, this.listEl);
+
+        // --- side
+        this.tabRefine = h('button.sv-tab', { type: 'button', role: 'tab', onclick: () => this.setSideTab('refine') }, icon('fa-wand-magic-sparkles'), 'AI推敲');
+        this.tabHistory = h('button.sv-tab', { type: 'button', role: 'tab', onclick: () => this.setSideTab('history') }, icon('fa-clock-rotate-left'), '履歴', h('span.sv-tab__badge'));
+        this.refinePanel = h('div.sv-side__panel', { role: 'tabpanel' });
+        this.historyPanel = h('div.sv-side__panel', { role: 'tabpanel' });
+        this.sideEl = h('aside.sv-side', null,
+            h('div.sv-tabs', { role: 'tablist' }, this.tabRefine, this.tabHistory),
+            this.refinePanel,
+            this.historyPanel,
+        );
+
+        const view = h('div.sv-view.sv-editor', null, topbar, toolbar, h('div.sv-editor__body', null, this.mainEl, this.sideEl));
+        this.buildRefinePanel();
+        return view;
+    }
+
+    toggleSide(force) {
+        this.state.sideOpen = force ?? !this.state.sideOpen;
+        this.el.classList.toggle('is-side-open', this.state.sideOpen);
+    }
+
+    setSideTab(tab) {
+        this.state.sideTab = tab;
+        this.renderSide();
+    }
+
+    /* -------------------------------------------------------------------- */
+    /* Rendering                                                             */
+    /* -------------------------------------------------------------------- */
+
+    resolveBaseId() {
+        const versions = this.scene.versions;
+        const ref = this.state.baseRef;
+        if (ref === 'original') return versions[0].id;
+        if (ref === 'prev') {
+            if (this.isViewingDraft) return this.session.previousVersionId();
+            const i = this.session.getVersionIndex(this.state.viewRef);
+            return versions[Math.max(0, i - 1)].id;
+        }
+        return this.session.getVersion(ref) ? ref : versions[0].id;
+    }
+
+    async getViewTexts() {
+        if (this.isViewingDraft) return this.session.draft;
+        return this.session.getTexts(this.state.viewRef);
+    }
+
+    async render() {
+        const token = ++this.renderToken;
+        try {
+            if (!this.isViewingDraft && !this.session.getVersion(this.state.viewRef)) this.state.viewRef = 'draft';
+            const viewTexts = await this.getViewTexts();
+            const baseId = this.resolveBaseId();
+            const baseTexts = this.state.diffOn ? await this.session.getTexts(baseId) : null;
+            if (token !== this.renderToken) return;
+            this.viewTexts = viewTexts;
+            this.baseTexts = baseTexts;
+            this.baseId = baseId;
+            this.computeDiffs();
+            this.renderTags();
+            this.renderToolbar();
+            this.renderBanner();
+            this.renderMessages();
+            this.renderSummary();
+            this.renderSide();
+            this.renderSaveState();
+        } catch (err) {
+            console.error('[SceneVault] render failed', err);
+            toast('error', `表示に失敗しました: ${err.message}`);
+        }
+    }
+
+    computeDiffs() {
+        this.diffs.clear();
+        this.hunkList = [];
+        this.reasonCands = null;
+        if (!this.state.diffOn) return;
+        for (const m of this.scene.messages) {
+            const a = this.baseTexts[m.id] ?? '';
+            const b = this.viewTexts[m.id] ?? '';
+            const key = `${a}\u0000${b}`;
+            let model = this.diffCache.get(key);
+            if (!model) {
+                model = computeHunks(a, b);
+                this.diffCache.set(key, model);
+                if (this.diffCache.size > 400) this.diffCache.delete(this.diffCache.keys().next().value);
+            }
+            this.diffs.set(m.id, model);
+            for (const hk of model.hunks) this.hunkList.push({ mid: m.id, idx: hk.index });
+        }
+        if (this.state.hunkCursor >= this.hunkList.length) this.state.hunkCursor = -1;
+    }
+
+    renderTags() {
+        const tags = this.scene.tags ?? [];
+        this.tagsEl.replaceChildren(
+            ...tags.map((t) => h('span.sv-chip.sv-chip--tag', null, `#${t}`)),
+            h('button.sv-chip.sv-chip--add', { type: 'button', title: 'タグを編集', onclick: () => this.editTags() }, icon('fa-tag'), tags.length ? '編集' : 'タグを追加'),
+        );
+    }
+
+    versionOption(v) {
+        return h('option', { value: v.id }, `${versionLabel(v)} · ${formatDate(v.createdAt).slice(5)}`);
+    }
+
+    renderToolbar() {
+        const versions = [...this.scene.versions].reverse();
+        this.baseSelect.replaceChildren(
+            h('option', { value: 'original' }, '原本 (v1)'),
+            h('option', { value: 'prev' }, '直前のバージョン'),
+            h('optgroup', { label: 'バージョンを指定' }, versions.map((v) => this.versionOption(v))),
+        );
+        this.baseSelect.value = this.state.baseRef;
+        this.viewSelect.replaceChildren(
+            h('option', { value: 'draft' }, this.session.isDirty() ? '現在の本文（編集中）' : '現在の本文'),
+            h('optgroup', { label: '過去のバージョン' }, versions.map((v) => this.versionOption(v))),
+        );
+        this.viewSelect.value = this.state.viewRef;
+        this.diffSwitch.input.checked = this.state.diffOn;
+        this.baseSelect.disabled = !this.state.diffOn;
+        this.el.classList.toggle('is-diff', this.state.diffOn);
+        this.renderNav();
+    }
+
+    renderNav() {
+        const n = this.hunkList.length;
+        const on = this.state.diffOn && n > 0;
+        this.navPrev.disabled = !on;
+        this.navNext.disabled = !on;
+        this.navCounter.textContent = !this.state.diffOn ? '—' : n === 0 ? '変更なし' : `${this.state.hunkCursor >= 0 ? this.state.hunkCursor + 1 : '–'} / ${n}`;
+    }
+
+    renderBanner() {
+        if (this.isViewingDraft) {
+            this.bannerEl.hidden = true;
+            return;
+        }
+        const v = this.session.getVersion(this.state.viewRef);
+        this.bannerEl.hidden = false;
+        this.bannerEl.replaceChildren(
+            icon('fa-eye'),
+            h('div.sv-banner__text', null, h('b', null, versionLabel(v)), ` を表示中（${formatDate(v.createdAt)}・読み取り専用）`),
+            button('このバージョンを復元', { icon: 'fa-clock-rotate-left', size: 'sm', variant: 'primary', disabled: this.state.running, onClick: () => this.restoreVersion(v.id) }),
+            button('現在の本文に戻る', { size: 'sm', onClick: () => this.setView('draft') }),
+        );
+    }
+
+    renderSummary() {
+        if (!this.state.diffOn) {
+            this.summaryEl.hidden = true;
+            return;
+        }
+        const counts = { replace: 0, insert: 0, delete: 0 };
+        let changedMsgs = 0;
+        for (const model of this.diffs.values()) {
+            if (model.hunks.length) changedMsgs++;
+            for (const hk of model.hunks) counts[hk.kind]++;
+        }
+        const baseV = this.session.getVersion(this.baseId);
+        const viewLabel = this.isViewingDraft ? '現在の本文' : versionLabel(this.session.getVersion(this.state.viewRef));
+        this.summaryEl.hidden = false;
+        const total = counts.replace + counts.insert + counts.delete;
+        this.summaryEl.replaceChildren(
+            h('span.sv-diffsummary__route', null, h('b', null, versionLabel(baseV)), icon('fa-arrow-right'), h('b', null, viewLabel)),
+            total === 0
+                ? h('span.sv-muted', null, '差分はありません')
+                : h('span.sv-diffsummary__counts', null,
+                    h('span.sv-count.sv-count--replace', null, `置換 ${counts.replace}`),
+                    h('span.sv-count.sv-count--insert', null, `追加 ${counts.insert}`),
+                    h('span.sv-count.sv-count--delete', null, `削除 ${counts.delete}`),
+                    h('span.sv-muted', null, `（${changedMsgs}件のメッセージ）`)),
+            ...(total ? [h('span.sv-muted.sv-diffsummary__hint', null, '変更箇所をクリックすると詳細と変更理由を表示します')] : []),
+        );
+    }
+
+    renderMessages() {
+        const partial = this.state.targetMode === 'partial';
+        this.listEl.classList.toggle('is-partial', partial);
+        const seen = new Set();
+        this.scene.messages.forEach((m, i) => {
+            seen.add(m.id);
+            let card = this.cards.get(m.id);
+            if (!card) {
+                card = this.createCard(m, i);
+                this.cards.set(m.id, card);
+            }
+            this.updateCard(card, m, i);
+            if (this.listEl.children[i] !== card.el) this.listEl.insertBefore(card.el, this.listEl.children[i] ?? null);
+        });
+        for (const [id, card] of this.cards) {
+            if (!seen.has(id)) {
+                card.el.remove();
+                this.cards.delete(id);
+            }
+        }
+    }
+
+    createCard(m, i) {
+        const checkLabel = checkControl({
+            className: 'sv-msg__check.sv-check',
+            title: '推敲対象（Shift+クリックで範囲選択）',
+            ariaLabel: `メッセージ #${i + 1} を推敲対象にする`,
+            onToggle: (checked, shift) => this.onTargetCheck(m.id, checked, shift),
+        });
+        const check = checkLabel.input;
+        const name = m.name || ROLE_LABELS[m.role];
+        const el = h('section.sv-msg', { dataset: { role: m.role, mid: m.id } },
+            h('div.sv-msg__head', null,
+                checkLabel,
+                h('span.sv-avatar', { 'aria-hidden': 'true' }, (name || '?').slice(0, 1)),
+                h('span.sv-msg__name', null, name),
+                h('span.sv-badge.sv-badge--role', null, ROLE_LABELS[m.role] ?? m.role),
+                h('span.sv-msg__num', null, `#${i + 1}`),
+                h('span.sv-msg__spacer'),
+                h('span.sv-msg__changes'),
+            ),
+            h('div.sv-msg__body'),
+        );
+        el.addEventListener('dblclick', (e) => {
+            if (this.state.diffOn && this.isViewingDraft && !this.state.running && e.target.closest('.sv-msg__body')) {
+                this.state.editingId = m.id;
+                this.updateCard(this.cards.get(m.id), m, i);
+                const ta = el.querySelector('textarea');
+                ta?.focus();
+            }
+        });
+        return { el, check, body: el.querySelector('.sv-msg__body'), changes: el.querySelector('.sv-msg__changes'), mode: null, textarea: null };
+    }
+
+    updateCard(card, m) {
+        const selected = this.state.selected.has(m.id);
+        card.check.checked = selected;
+        card.check.disabled = this.state.running;
+        card.el.classList.toggle('is-target', this.state.targetMode === 'partial' && selected);
+        const model = this.diffs.get(m.id);
+        const n = model?.hunks.length ?? 0;
+        card.changes.textContent = this.state.diffOn && n ? `${n}箇所の変更` : '';
+        card.el.classList.toggle('has-changes', Boolean(this.state.diffOn && n));
+
+        const text = this.viewTexts[m.id] ?? '';
+        const editing = this.isViewingDraft && (!this.state.diffOn || this.state.editingId === m.id);
+        if (editing) {
+            if (card.mode !== 'edit' || !card.textarea) {
+                const ta = h('textarea.sv-msg__textarea', { spellcheck: false, 'aria-label': `${m.name} のメッセージ本文` });
+                ta.value = text;
+                ta.addEventListener('input', () => {
+                    this.session.setDraftText(m.id, ta.value);
+                    autoSize(ta);
+                    this.renderHistoryDebounced();
+                });
+                ta.addEventListener('blur', () => {
+                    if (this.state.diffOn && this.state.editingId === m.id) {
+                        this.state.editingId = null;
+                        this.render();
+                    }
+                });
+                card.body.replaceChildren(ta);
+                card.textarea = ta;
+                card.mode = 'edit';
+                requestAnimationFrame(() => autoSize(ta));
+            } else if (card.textarea.value !== text && document.activeElement !== card.textarea) {
+                card.textarea.value = text;
+                requestAnimationFrame(() => autoSize(card.textarea));
+            }
+            card.textarea.readOnly = this.state.running;
+            return;
+        }
+        card.textarea = null;
+        if (this.state.diffOn && model) {
+            card.mode = 'diff';
+            card.body.replaceChildren(this.renderDiffBody(m.id, model));
+            card.body.title = this.isViewingDraft ? 'ダブルクリックで編集' : '';
+        } else {
+            card.mode = 'read';
+            card.body.replaceChildren(h('div.sv-msg__text', null, text));
+            card.body.title = '';
+        }
+    }
+
+    renderDiffBody(mid, model) {
+        const wrap = h('div.sv-msg__text.sv-diff');
+        for (const seg of model.segments) {
+            if (seg.type === 'equal') {
+                wrap.appendChild(document.createTextNode(seg.text));
+                continue;
+            }
+            const hk = model.hunks[seg.hunk];
+            const key = `${mid}:${hk.index}`;
+            const common = {
+                tabindex: '0',
+                role: 'button',
+                dataset: { hunk: key },
+                onclick: (e) => {
+                    e.stopPropagation();
+                    this.openHunk(mid, hk.index, e.currentTarget);
+                },
+                onkeydown: (e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        this.openHunk(mid, hk.index, e.currentTarget);
+                    }
+                },
+            };
+            if (hk.kind === 'delete') {
+                wrap.appendChild(h('span.sv-hunk.sv-hunk--delete', { ...common, title: `削除: ${truncate(hk.del, 80)}`, 'aria-label': `削除された文章: ${truncate(hk.del, 80)}` },
+                    icon('fa-delete-left'), h('span.sv-hunk__delcount', null, `${hk.del.replace(/\s/g, '').length || hk.del.length}字`)));
+            } else {
+                const ws = !hk.ins.trim();
+                wrap.appendChild(h(`mark.sv-hunk.sv-hunk--${hk.kind}`, {
+                    ...common,
+                    class: ws ? 'sv-hunk--ws' : undefined,
+                    title: hk.kind === 'replace' ? `置換: ${truncate(hk.del, 60)} → ${truncate(hk.ins, 60)}` : `追加: ${truncate(hk.ins, 80)}`,
+                }, ws ? h('span.sv-hunk__ws', { 'aria-hidden': 'true' }, hk.ins.includes('\n') ? '↵' : '␣') : null, hk.ins));
+            }
+        }
+        if (!model.segments.length) wrap.appendChild(h('span.sv-muted', null, '（空のメッセージ）'));
+        return wrap;
+    }
+
+    /* -------------------------------------------------------------------- */
+    /* Diff interaction                                                      */
+    /* -------------------------------------------------------------------- */
+
+    collectReasonCandidates() {
+        if (this.reasonCands) return this.reasonCands;
+        const versions = this.scene.versions;
+        const baseIdx = this.session.getVersionIndex(this.baseId);
+        const viewIdx = this.isViewingDraft ? versions.length - 1 : this.session.getVersionIndex(this.state.viewRef);
+        const lo = Math.min(baseIdx, viewIdx);
+        const hi = Math.max(baseIdx, viewIdx);
+        const range = versions.slice(lo + 1, hi + 1);
+        const cands = [];
+        const kinds = new Set();
+        for (const v of range) {
+            kinds.add(v.type);
+            if (v.type === 'ai') for (const c of v.changes ?? []) cands.push({ ...c, version: v });
+        }
+        if (this.isViewingDraft && this.session.isDirty()) kinds.add('draft');
+        this.reasonCands = { cands, kinds, reversed: baseIdx > viewIdx };
+        return this.reasonCands;
+    }
+
+    /** @returns {any[]} AI change entries explaining this hunk */
+    reasonsFor(mid, hk) {
+        const { cands, reversed } = this.collectReasonCandidates();
+        const list = cands.filter((c) => !c.messageId || c.messageId === mid);
+        if (!list.length) return [];
+        const oldText = this.baseTexts[mid] ?? '';
+        const newText = this.viewTexts[mid] ?? '';
+        if (reversed) {
+            const flipped = { ...hk, del: hk.ins, ins: hk.del, oldStart: hk.newStart, oldEnd: hk.newEnd, newStart: hk.oldStart, newEnd: hk.oldEnd };
+            return findReasons(flipped, newText, oldText, list);
+        }
+        return findReasons(hk, oldText, newText, list);
+    }
+
+    missingReasonText() {
+        const { kinds } = this.collectReasonCandidates();
+        const hasAi = kinds.has('ai');
+        const other = [...kinds].filter((k) => k !== 'ai' && k !== 'original');
+        const names = other.map((k) => (k === 'draft' ? '未確定の手動編集' : VERSION_TYPES[k]?.label ?? k));
+        if (!hasAi && other.length) return `この変更は${names.join('・')}によるもので、AIによる変更理由はありません。`;
+        if (hasAi && other.length) return `変更理由を取得できませんでした。AIが理由を出力しなかったか、${names.join('・')}による変更の可能性があります。`;
+        return '変更理由を取得できませんでした（AIの応答に、この変更に対応する理由が含まれていませんでした）。';
+    }
+
+    openHunk(mid, idx, anchor) {
+        const model = this.diffs.get(mid);
+        const hk = model?.hunks[idx];
+        if (!hk) return;
+        const msgIndex = this.scene.messages.findIndex((m) => m.id === mid);
+        const msg = this.scene.messages[msgIndex];
+        const pos = this.hunkList.findIndex((x) => x.mid === mid && x.idx === idx);
+        this.state.hunkCursor = pos;
+        this.markCurrent(anchor);
+        this.renderNav();
+
+        const oldText = this.baseTexts[mid] ?? '';
+        const newText = this.viewTexts[mid] ?? '';
+        const ctxLen = 24;
+        const snippet = (text, start, end, cls) => h('div.sv-pop__snippet', null,
+            start > ctxLen ? '…' : '', text.slice(Math.max(0, start - ctxLen), start),
+            end > start ? h(`span.${cls}`, null, text.slice(start, end)) : h('span.sv-pop__none', null, cls === 'sv-pop__del' ? '（なし）' : '（削除）'),
+            text.slice(end, end + ctxLen), end + ctxLen < text.length ? '…' : '');
+
+        const reasons = this.reasonsFor(mid, hk).filter((c) => c.reason);
+        const baseV = this.session.getVersion(this.baseId);
+        const reasonBlock = reasons.length
+            ? h('div.sv-pop__reasons', null, reasons.map((c) => h('div.sv-pop__reason', null,
+                reasons.length > 1 && (c.before || c.after)
+                    ? h('div.sv-pop__pair', null, c.before ? h('del', null, truncate(c.before, 60)) : null, c.before && c.after ? icon('fa-arrow-right') : null, c.after ? h('ins', null, truncate(c.after, 60)) : null)
+                    : null,
+                h('p', null, c.reason),
+                h('div.sv-pop__source', null, icon(VERSION_TYPES.ai.icon), `${versionLabel(c.version)}（${METHOD_LABELS[c.version.method] ?? ''}）`,
+                    c.version.instruction ? h('span.sv-pop__instr', { title: c.version.instruction }, `「${truncate(c.version.instruction, 40)}」`) : null))))
+            : h('div.sv-pop__reason.is-missing', null, icon('fa-circle-question'), h('p', null, this.missingReasonText()));
+
+        const canRevert = this.isViewingDraft && !this.state.running;
+        const content = h('div.sv-pop', null,
+            h('div.sv-pop__head', null,
+                h(`span.sv-kind.sv-kind--${hk.kind}`, null, KIND_LABELS[hk.kind]),
+                h('span.sv-pop__where', null, `#${msgIndex + 1} ${msg.name || ROLE_LABELS[msg.role]}`),
+                h('span.sv-pop__pos', null, `${pos + 1} / ${this.hunkList.length}`),
+                iconButton('fa-xmark', '閉じる', () => closePopover()),
+            ),
+            h('div.sv-pop__section', null, h('div.sv-pop__label', null, `変更前（${versionLabel(baseV)}）`), snippet(oldText, hk.oldStart, hk.oldEnd, 'sv-pop__del')),
+            h('div.sv-pop__section', null, h('div.sv-pop__label', null, '変更後'), snippet(newText, hk.newStart, hk.newEnd, 'sv-pop__ins')),
+            h('div.sv-pop__section', null, h('div.sv-pop__label', null, '変更理由'), reasonBlock),
+            h('div.sv-pop__foot', null,
+                iconButton('fa-chevron-up', '前の変更', () => this.navigate(-1, true)),
+                iconButton('fa-chevron-down', '次の変更', () => this.navigate(1, true)),
+                h('span.sv-msg__spacer'),
+                canRevert
+                    ? button('この変更を元に戻す', { icon: 'fa-rotate-left', size: 'sm', variant: 'primary', title: `この箇所だけを ${versionLabel(baseV)} の状態に戻します`, onClick: () => this.revertHunkAt(mid, idx) })
+                    : h('span.sv-muted.sv-small', null, this.state.running ? '推敲中は復元できません' : '現在の本文の表示中のみ復元できます'),
+            ),
+        );
+        openPopover(anchor, content, { className: 'sv-popover--hunk' });
+    }
+
+    markCurrent(el) {
+        this.listEl.querySelectorAll('.sv-hunk.is-current').forEach((x) => x.classList.remove('is-current'));
+        el?.classList.add('is-current');
+    }
+
+    navigate(dir, openPop = false) {
+        const n = this.hunkList.length;
+        if (!this.state.diffOn || !n) return;
+        let c = this.state.hunkCursor;
+        c = c < 0 ? (dir > 0 ? 0 : n - 1) : (c + dir + n) % n;
+        this.state.hunkCursor = c;
+        const { mid, idx } = this.hunkList[c];
+        const el = this.listEl.querySelector(`[data-hunk="${CSS.escape(`${mid}:${idx}`)}"]`);
+        this.renderNav();
+        if (!el) return;
+        this.markCurrent(el);
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        el.classList.remove('is-flash');
+        void el.offsetWidth;
+        el.classList.add('is-flash');
+        el.focus({ preventScroll: true });
+        if (openPop) setTimeout(() => this.openHunk(mid, idx, el), 220);
+        else closePopover();
+    }
+
+    async revertHunkAt(mid, idx) {
+        const model = this.diffs.get(mid);
+        const hk = model?.hunks[idx];
+        if (!hk || !this.isViewingDraft) return;
+        closePopover();
+        const newText = revertHunk(model, idx);
+        const baseV = this.session.getVersion(this.baseId);
+        const n = this.scene.messages.findIndex((m) => m.id === mid) + 1;
+        try {
+            const v = await this.session.restoreHunk(mid, newText, {
+                messageId: mid,
+                kind: hk.kind,
+                removedText: hk.ins,
+                restoredText: hk.del,
+                baseVersionId: this.baseId,
+                note: `#${n} の${KIND_LABELS[hk.kind]}箇所を ${versionLabel(baseV)} の状態に戻しました`,
+            });
+            if (v) toast('success', `変更を元に戻しました（${versionLabel(v)} として履歴に保存）。`);
+            this.state.hunkCursor = -1;
+            await this.render();
+        } catch (err) {
+            toast('error', `復元に失敗しました。本文は変更されていません: ${err.message}`);
+        }
+    }
+
+    /* -------------------------------------------------------------------- */
+    /* Target selection (partial refinement)                                 */
+    /* -------------------------------------------------------------------- */
+
+    onTargetCheck(mid, checked, shift) {
+        const ids = this.session.ids;
+        if (shift && this.state.lastChecked) {
+            const a = ids.indexOf(this.state.lastChecked);
+            const b = ids.indexOf(mid);
+            for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
+                if (checked) this.state.selected.add(ids[i]);
+                else this.state.selected.delete(ids[i]);
+            }
+        } else if (checked) {
+            this.state.selected.add(mid);
+        } else {
+            this.state.selected.delete(mid);
+        }
+        this.state.lastChecked = mid;
+        this.refreshTargets();
+    }
+
+    setAllTargets(on) {
+        this.state.selected = on ? new Set(this.session.ids) : new Set();
+        this.refreshTargets();
+    }
+
+    refreshTargets() {
+        this.scene.messages.forEach((m, i) => {
+            const card = this.cards.get(m.id);
+            if (card) {
+                const sel = this.state.selected.has(m.id);
+                card.check.checked = sel;
+                card.el.classList.toggle('is-target', this.state.targetMode === 'partial' && sel);
+            }
+        });
+        this.listEl.classList.toggle('is-partial', this.state.targetMode === 'partial');
+        this.updateRefineControls();
+    }
+
+    targetIds() {
+        if (this.state.targetMode === 'all') return this.session.ids;
+        return this.session.ids.filter((id) => this.state.selected.has(id));
+    }
+
+    /* -------------------------------------------------------------------- */
+    /* Side panel                                                            */
+    /* -------------------------------------------------------------------- */
+
+    renderSide() {
+        const tab = this.state.sideTab;
+        this.tabRefine.classList.toggle('is-active', tab === 'refine');
+        this.tabHistory.classList.toggle('is-active', tab === 'history');
+        this.tabRefine.setAttribute('aria-selected', String(tab === 'refine'));
+        this.tabHistory.setAttribute('aria-selected', String(tab === 'history'));
+        this.refinePanel.hidden = tab !== 'refine';
+        this.historyPanel.hidden = tab !== 'history';
+        this.tabHistory.querySelector('.sv-tab__badge').textContent = String(this.scene.versions.length);
+        this.updateRefineControls();
+        if (tab === 'history') this.renderHistory();
+    }
+
+    buildRefinePanel() {
+        this.targetSeg = segmented([
+            { value: 'all', label: '全体修正', icon: 'fa-layer-group' },
+            { value: 'partial', label: '部分修正', icon: 'fa-list-check' },
+        ], this.state.targetMode, (v) => {
+            this.state.targetMode = v;
+            if (v === 'partial' && this.state.selected.size === 0) this.state.selected = new Set(this.session.ids);
+            this.refreshTargets();
+        });
+        this.partialInfo = h('div.sv-partial');
+        this.methodSeg = segmented([
+            { value: 'auto', label: '自動改善', icon: 'fa-wand-magic-sparkles' },
+            { value: 'instruction', label: '自由指示', icon: 'fa-comment-dots' },
+        ], this.state.method, (v) => {
+            this.state.method = v;
+            this.updateRefineControls();
+            if (v === 'instruction') requestAnimationFrame(() => this.instructionInput.focus());
+        });
+        this.autoInfo = h('p.sv-muted.sv-small.sv-method-info', null, '文章表現・描写・構成・テンポ・自然さなどを総合的に改善します。');
+        this.instructionInput = h('textarea.sv-input.sv-textarea', {
+            rows: 4, placeholder: '例：情景描写を増やして、会話のテンポを少し速くしてください。キャラクターの口調は変えないこと。', 'aria-label': '推敲の指示',
+        });
+        this.instructionInput.addEventListener('input', () => {
+            this.state.instruction = this.instructionInput.value;
+            this.updateRefineControls();
+        });
+        this.instructionInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                this.runRefine();
+            }
+        });
+        this.recentEl = h('div.sv-recent');
+        this.instructionWrap = h('div.sv-instruction', null, this.instructionInput, this.recentEl);
+        this.runBtn = button('推敲を実行', { icon: 'fa-wand-magic-sparkles', variant: 'primary', size: 'lg', cls: 'sv-run', onClick: () => this.runRefine() });
+        this.progressEl = h('div.sv-progress', { hidden: true });
+        this.resultEl = h('div.sv-result', { hidden: true });
+        this.connEl = h('div.sv-conn');
+
+        this.refinePanel.replaceChildren(
+            h('div.sv-section', null, h('div.sv-section__title', null, '修正対象'), this.targetSeg, this.partialInfo),
+            h('div.sv-section', null, h('div.sv-section__title', null, '修正方法'), this.methodSeg, this.autoInfo, this.instructionWrap),
+            h('div.sv-section', null, this.runBtn, this.progressEl, h('p.sv-muted.sv-small', null, '推敲結果は本文に即時反映され、履歴に新しいバージョンとして保存されます。失敗・中断時は本文を変更しません。')),
+            this.resultEl,
+            this.connEl,
+        );
+    }
+
+    updateRefineControls() {
+        if (!this.runBtn) return;
+        const st = this.state;
+        const total = this.session.ids.length;
+        const n = this.targetIds().length;
+        this.targetSeg.setValue(st.targetMode);
+        this.methodSeg.setValue(st.method);
+        if (st.targetMode === 'partial') {
+            this.partialInfo.hidden = false;
+            this.partialInfo.replaceChildren(
+                h('div.sv-partial__row', null,
+                    h('span', null, h('b', null, String(n)), ` / ${total} 件を選択`),
+                    h('span.sv-msg__spacer'),
+                    button('全選択', { size: 'sm', disabled: st.running, onClick: () => this.setAllTargets(true) }),
+                    button('全解除', { size: 'sm', disabled: st.running, onClick: () => this.setAllTargets(false) })),
+                h('p.sv-muted.sv-small', null, '本文左のチェックボックスで対象を選択します（Shift+クリックで範囲選択）。対象外のメッセージは文脈として参照され、変更されません。'),
+            );
+        } else {
+            this.partialInfo.hidden = false;
+            this.partialInfo.replaceChildren(h('p.sv-muted.sv-small', null, `シーン全体（${total}件のメッセージ）を推敲します。`));
+        }
+        const isInstr = st.method === 'instruction';
+        this.autoInfo.hidden = isInstr;
+        this.instructionWrap.hidden = !isInstr;
+        if (this.instructionInput.value !== st.instruction) this.instructionInput.value = st.instruction;
+        this.instructionInput.disabled = st.running;
+        const recent = this.settings.recentInstructions ?? [];
+        this.recentEl.replaceChildren(...(recent.length ? [h('span.sv-muted.sv-small', null, '最近の指示:'), ...recent.slice(0, 6).map((r) => h('button.sv-chip.sv-chip--suggest', {
+            type: 'button', title: r, disabled: st.running ? true : undefined,
+            onclick: () => {
+                st.instruction = r;
+                this.updateRefineControls();
+            },
+        }, truncate(r, 28)))] : []));
+        const blocked = st.running || n === 0 || (isInstr && !st.instruction.trim());
+        this.runBtn.disabled = blocked;
+        this.runBtn.querySelector('span').textContent = st.running ? '推敲中…'
+            : `${st.targetMode === 'partial' && n < total ? `${n}件を` : '全体を'}${isInstr ? '指示どおりに推敲' : '自動改善'}`;
+        this.runBtn.title = n === 0 ? '推敲対象のメッセージを選択してください' : isInstr && !st.instruction.trim() ? '指示を入力してください' : 'Ctrl+Enter でも実行できます';
+        this.targetSeg.querySelectorAll('button').forEach((b) => (b.disabled = st.running));
+        this.methodSeg.querySelectorAll('button').forEach((b) => (b.disabled = st.running));
+        this.renderConnection();
+    }
+
+    renderConnection() {
+        try {
+            const ctx = globalThis.SillyTavern.getContext();
+            let model = '';
+            if (ctx.mainApi === 'openai') model = ctx.getChatCompletionModel?.() ?? ctx.chatCompletionSettings?.chat_completion_source ?? '';
+            else if (ctx.mainApi === 'textgenerationwebui') model = ctx.textCompletionSettings?.type ?? '';
+            const online = ctx.onlineStatus && ctx.onlineStatus !== 'no_connection';
+            this.connEl.replaceChildren(
+                h('span.sv-dot', { class: online ? 'is-on' : 'is-off' }),
+                h('span', null, online ? `接続: ${ctx.mainApi}${model ? ` / ${model}` : ''}` : '未接続（SillyTavernのAPI接続を確認してください）'),
+            );
+        } catch {
+            this.connEl.replaceChildren();
+        }
+    }
+
+    renderHistory() {
+        if (this.state.sideTab !== 'history') return;
+        const versions = [...this.scene.versions].reverse();
+        const headId = this.scene.headVersionId;
+        const items = [];
+        if (this.session.isDirty()) {
+            items.push(h('div.sv-ver.sv-ver--pending', null,
+                h('span.sv-ver__dot', null, icon('fa-pen')),
+                h('div.sv-ver__main', null,
+                    h('div.sv-ver__title', null, '未確定の手動編集', h('span.sv-badge.sv-badge--soft', null, '自動保存済み')),
+                    h('div.sv-ver__meta', null, '他の操作の前や、エディターを閉じるときに履歴へ確定されます。'),
+                    h('div.sv-ver__actions', null, button('いま確定する', {
+                        size: 'sm', icon: 'fa-check', disabled: this.state.running,
+                        onClick: async () => {
+                            try {
+                                await this.session.flush();
+                                const v = await this.session.commitManual();
+                                if (v) toast('success', `${versionLabel(v)} として保存しました。`);
+                                this.render();
+                            } catch (err) {
+                                toast('error', `保存に失敗しました: ${err.message}`);
+                            }
+                        },
+                    })),
+                )));
+        }
+        for (const v of versions) items.push(this.renderVersionItem(v, headId));
+        this.historyPanel.replaceChildren(
+            h('div.sv-history__head', null, h('span.sv-muted.sv-small', null, `${this.scene.versions.length} バージョン · 復元しても履歴は失われません`)),
+            h('div.sv-history', null, items),
+        );
+    }
+
+    renderVersionItem(v, headId) {
+        const type = VERSION_TYPES[v.type] ?? { label: v.type, icon: 'fa-circle' };
+        const total = this.session.ids.length;
+        const isHead = v.id === headId && !this.session.isDirty();
+        const isView = this.state.viewRef === v.id;
+        const isBase = this.state.diffOn && this.baseId === v.id;
+        const meta = [formatDate(v.createdAt)];
+        if (v.type !== 'original') meta.push(`対象: ${targetLabel(v.target, total)}`);
+        if (v.type === 'ai') meta.push(METHOD_LABELS[v.method] ?? '');
+        if (v.stats?.changedMessages !== undefined && v.type !== 'original') meta.push(`${v.stats.changedMessages}件のメッセージを変更`);
+
+        let reasonInfo = null;
+        if (v.type === 'ai') {
+            const total2 = v.stats?.hunks ?? 0;
+            const matched = v.stats?.reasonsMatched ?? 0;
+            if (!v.changes?.length) reasonInfo = h('div.sv-ver__warn', null, icon('fa-triangle-exclamation'), 'AIから変更理由を取得できませんでした');
+            else if (total2 && matched < total2) reasonInfo = h('div.sv-ver__warn', null, icon('fa-circle-info'), `変更理由: ${matched}/${total2} 箇所に対応（一部取得できず）`);
+            else reasonInfo = h('div.sv-ver__ok', null, icon('fa-circle-check'), `変更理由 ${v.changes.length} 件`);
+        }
+
+        const details = v.type === 'ai' && v.changes?.length ? h('details.sv-ver__details', null,
+            h('summary', null, 'AIの変更理由を一覧表示'),
+            h('ol.sv-reasons', null, v.changes.map((c) => {
+                const n = c.messageId ? this.session.ids.indexOf(c.messageId) + 1 : null;
+                return h('li', null,
+                    n ? h('span.sv-reasons__n', null, `#${n}`) : null,
+                    c.before || c.after ? h('div.sv-reasons__pair', null,
+                        c.before ? h('del', null, truncate(c.before, 120)) : null,
+                        c.after ? h('ins', null, truncate(c.after, 120)) : null) : null,
+                    h('div.sv-reasons__text', null, c.reason || '（理由なし）'));
+            }))) : null;
+
+        const warnings = v.warnings?.length ? h('details.sv-ver__details', null,
+            h('summary', null, `警告 ${v.warnings.length} 件`),
+            h('ul.sv-reasons', null, v.warnings.map((w) => h('li', null, w)))) : null;
+
+        const menuBtn = iconButton('fa-ellipsis', 'その他', () => openMenu(menuBtn, [
+            { label: 'このバージョンを書き出し', icon: 'fa-file-export', onClick: () => this.app.exportScene(this.scene.id, v.id) },
+            { label: '原本と比較', icon: 'fa-code-compare', disabled: v.type === 'original', onClick: () => { this.state.baseRef = 'original'; this.setView(v.id, true); } },
+        ]));
+
+        return h('div.sv-ver', { class: [isHead ? 'is-head' : '', isView ? 'is-view' : '', isBase ? 'is-base' : ''].join(' '), dataset: { type: v.type } },
+            h('span.sv-ver__dot', null, icon(type.icon)),
+            h('div.sv-ver__main', null,
+                h('div.sv-ver__title', null, `v${v.number} ${type.label}`,
+                    isHead ? h('span.sv-badge.sv-badge--accent', null, '現在') : null,
+                    isView ? h('span.sv-badge.sv-badge--soft', null, '表示中') : null,
+                    isBase ? h('span.sv-badge.sv-badge--soft', null, '比較元') : null),
+                h('div.sv-ver__meta', null, meta.filter(Boolean).join(' · ')),
+                v.instruction ? h('div.sv-ver__instr', null, icon('fa-quote-left'), v.instruction) : null,
+                v.note && v.type !== 'ai' ? h('div.sv-ver__note', null, v.note) : null,
+                reasonInfo,
+                details,
+                warnings,
+                h('div.sv-ver__actions', null,
+                    button(isView ? '表示中' : '表示', { size: 'sm', icon: 'fa-eye', disabled: isView, onClick: () => this.setView(v.id) }),
+                    button('比較', { size: 'sm', icon: 'fa-code-compare', title: 'このバージョンを比較元にして差分を表示', disabled: isBase, onClick: () => this.compareWith(v.id) }),
+                    button('復元', { size: 'sm', icon: 'fa-clock-rotate-left', disabled: this.state.running || isHead, onClick: () => this.restoreVersion(v.id) }),
+                    menuBtn),
+            ));
+    }
+
+    /* -------------------------------------------------------------------- */
+    /* Actions                                                               */
+    /* -------------------------------------------------------------------- */
+
+    async setView(ref, diff = false) {
+        closePopover();
+        this.state.viewRef = ref;
+        this.state.editingId = null;
+        this.state.hunkCursor = -1;
+        if (diff) this.state.diffOn = true;
+        if (ref !== 'draft') await this.session.flush().catch(() => { });
+        await this.render();
+        this.mainEl.scrollTop = 0;
+    }
+
+    async compareWith(versionId) {
+        this.state.baseRef = versionId;
+        this.state.diffOn = true;
+        this.state.hunkCursor = -1;
+        await this.render();
+    }
+
+    async restoreVersion(versionId) {
+        const v = this.session.getVersion(versionId);
+        const ok = await confirmDialog({
+            title: 'バージョンを復元',
+            message: `${versionLabel(v)}（${formatDate(v.createdAt)}）の本文を現在の本文として復元します。現在の本文を含むこれまでの履歴はすべて残ります。`,
+            confirmLabel: '復元する',
+        });
+        if (!ok) return;
+        try {
+            await this.session.flush();
+            const created = await this.session.restoreVersion(versionId);
+            if (!created) toast('info', '現在の本文と同じ内容のため、変更はありません。');
+            else toast('success', `${versionLabel(v)} を復元しました（${versionLabel(created)}）。`);
+            this.state.viewRef = 'draft';
+            this.state.baseRef = 'prev';
+            this.state.diffOn = true;
+            await this.render();
+        } catch (err) {
+            toast('error', `復元に失敗しました。本文は変更されていません: ${err.message}`);
+        }
+    }
+
+    async saveTitle() {
+        const title = this.titleInput.value.trim();
+        if (!title) {
+            this.titleInput.value = this.scene.title;
+            return;
+        }
+        if (title === this.scene.title) return;
+        try {
+            await this.session.updateMeta({ title });
+        } catch (err) {
+            toast('error', `タイトルを保存できませんでした: ${err.message}`);
+        }
+    }
+
+    async editTags() {
+        const tags = await this.app.tagDialog(this.scene.tags ?? []);
+        if (!tags) return;
+        try {
+            await this.session.updateMeta({ tags });
+            this.renderTags();
+        } catch (err) {
+            toast('error', `タグを保存できませんでした: ${err.message}`);
+        }
+    }
+
+    async exportCurrent() {
+        await this.app.exportScene(this.scene.id, this.state.viewRef);
+    }
+
+    renderSaveState() {
+        const s = this.session.saveState;
+        const map = {
+            saved: ['fa-cloud', '保存済み', ''],
+            pending: ['fa-pen', '編集中…', 'is-pending'],
+            saving: ['fa-rotate', '保存中…', 'is-saving'],
+            error: ['fa-triangle-exclamation', '保存失敗 — クリックで再試行', 'is-error'],
+        };
+        const [ic, label, cls] = map[s] ?? map.saved;
+        this.saveStatusEl.className = `sv-save-status ${cls}`;
+        this.saveStatusEl.disabled = s !== 'error';
+        this.saveStatusEl.title = s === 'error' ? String(this.session.saveError?.message ?? '') : `保存先: ${this.app.store.backendName === 'server' ? 'SillyTavernサーバー' : 'ブラウザ'}`;
+        this.saveStatusEl.replaceChildren(icon(ic), h('span', null, label));
+    }
+
+    async retrySave() {
+        try {
+            await this.session.persist();
+            toast('success', '保存しました。');
+        } catch (err) {
+            toast('error', `保存に失敗しました: ${err.message}`);
+        }
+    }
+
+    onKey(e) {
+        if (e.altKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+            e.preventDefault();
+            this.navigate(e.key === 'ArrowDown' ? 1 : -1);
+        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+            e.preventDefault();
+            this.session.flush().then(() => toast('success', '保存しました。')).catch((err) => toast('error', err.message));
+        } else if (e.key === 'Escape' && this.state.editingId && document.activeElement?.tagName === 'TEXTAREA') {
+            document.activeElement.blur();
+        }
+    }
+
+    /* -------------------------------------------------------------------- */
+    /* AI refinement                                                         */
+    /* -------------------------------------------------------------------- */
+
+    async runRefine() {
+        const st = this.state;
+        if (st.running) return;
+        const targetIds = this.targetIds();
+        if (!targetIds.length) {
+            toast('warning', '推敲対象のメッセージを選択してください。');
+            return;
+        }
+        const instruction = st.instruction.trim();
+        if (st.method === 'instruction' && !instruction) {
+            toast('warning', '推敲の指示を入力してください。');
+            this.instructionInput.focus();
+            return;
+        }
+
+        closePopover();
+        try {
+            if (!this.isViewingDraft) await this.setView('draft');
+            await this.session.flush();
+            await this.session.commitManual('推敲前の手動編集');
+        } catch (err) {
+            toast('error', `推敲前の保存に失敗したため中止しました: ${err.message}`);
+            return;
+        }
+
+        const baseTexts = { ...this.session.headTexts };
+        const baseVersionId = this.scene.headVersionId;
+        const { systemPrompt, prompt } = buildPrompt({
+            scene: this.scene, texts: baseTexts, targetIds, method: st.method, instruction,
+            settings: { systemPrompt: this.settings.systemPrompt, autoGuide: this.settings.autoGuide },
+        });
+        const targetText = targetIds.map((id) => baseTexts[id]).join('\n');
+        const responseLength = pickResponseLength(Number(this.settings.responseLength) || 0, Number(this.settings.responseCap) || 8192, targetText);
+
+        const ctx = globalThis.SillyTavern.getContext();
+        const promptTokens = estimateTokens(systemPrompt + prompt);
+        if (ctx.maxContext && promptTokens + responseLength > ctx.maxContext) {
+            const ok = await confirmDialog({
+                title: 'コンテキスト長の確認',
+                message: `推定 ${promptTokens.toLocaleString()} トークンのプロンプトと最大 ${responseLength.toLocaleString()} トークンの応答が、現在のコンテキスト上限（${ctx.maxContext.toLocaleString()}）を超える可能性があります。部分修正で対象を絞ると改善します。続行しますか？`,
+                confirmLabel: '続行',
+            });
+            if (!ok) return;
+        }
+
+        st.running = true;
+        this.abort = new AbortController();
+        const started = Date.now();
+        this.el.classList.add('is-running');
+        const cancelBtn = button('中断', { icon: 'fa-stop', size: 'sm', variant: 'danger', onClick: () => this.cancelRefine() });
+        const timeEl = h('span.sv-progress__time', null, '0秒');
+        this.progressEl.hidden = false;
+        this.progressEl.replaceChildren(h('div.sv-spinner'), h('div.sv-progress__text', null, h('b', null, 'AIが推敲しています…'), h('span.sv-muted.sv-small', null, `${targetIds.length}件のメッセージ · `, timeEl)), cancelBtn);
+        const timer = setInterval(() => (timeEl.textContent = `${Math.round((Date.now() - started) / 1000)}秒`), 1000);
+        this.resultEl.hidden = true;
+        this.renderMessages();
+        this.updateRefineControls();
+        this.renderBanner();
+
+        let raw = '';
+        try {
+            raw = await callModel({ systemPrompt, prompt, responseLength, signal: this.abort.signal });
+            if (this.scene.headVersionId !== baseVersionId || this.session.isDirty()) {
+                throw new Error('推敲中に本文が変更されたため、結果を破棄しました。');
+            }
+            const parsed = parseResponse(raw);
+            if (!parsed.revised.size) {
+                const err = new Error('AIの応答を解釈できませんでした（指定の形式で出力されませんでした）。');
+                err.raw = raw;
+                throw err;
+            }
+            const result = applyResult({ scene: this.scene, baseTexts, targetIds, parsed });
+            if (!result.changedIds.length) {
+                this.showResult({ kind: 'nochange', warnings: result.warnings, raw });
+                toast('info', 'AIによる変更はありませんでした。本文はそのままです。');
+                return;
+            }
+            const perMessage = result.changedIds.map((id) => ({
+                messageId: id, oldText: baseTexts[id], newText: result.texts[id], hunks: computeHunks(baseTexts[id], result.texts[id]).hunks,
+            }));
+            const coverage = reasonCoverage(perMessage, result.changes);
+            const version = await this.session.addVersion(result.texts, {
+                type: 'ai',
+                method: st.method,
+                instruction: st.method === 'instruction' ? instruction : '',
+                target: { mode: targetIds.length === this.session.ids.length ? 'all' : 'partial', messageIds: [...targetIds] },
+                changes: result.changes,
+                warnings: result.warnings,
+                stats: { changedMessages: result.changedIds.length, hunks: coverage.total, reasonsMatched: coverage.matched },
+                durationMs: Date.now() - started,
+            });
+            if (st.method === 'instruction') this.rememberInstruction(instruction);
+            st.viewRef = 'draft';
+            st.baseRef = 'prev';
+            st.diffOn = true;
+            st.hunkCursor = -1;
+            this.showResult({ kind: 'ok', version, coverage, warnings: result.warnings, changedIds: result.changedIds, raw });
+            const missing = coverage.total - coverage.matched;
+            toast('success', `${versionLabel(version)} を作成しました：${result.changedIds.length}件のメッセージ・${coverage.total}箇所を変更。`);
+            if (!result.changes.length) toast('warning', 'AIから変更理由を取得できませんでした。差分は表示されますが、理由は「取得できませんでした」と表示されます。');
+            else if (missing > 0) toast('warning', `${missing}箇所の変更について、変更理由を取得できませんでした。`);
+            if (result.warnings.length) toast('warning', result.warnings.slice(0, 3).join('\n') + (result.warnings.length > 3 ? `\n…ほか${result.warnings.length - 3}件` : ''));
+        } catch (err) {
+            if (err instanceof GenerationCancelled) {
+                toast('info', '推敲を中断しました。本文は変更されていません。');
+            } else {
+                console.error('[SceneVault] refine failed', err, raw);
+                this.showResult({ kind: 'error', message: err.message, raw: err.raw ?? raw });
+                toast('error', `${err.message} 本文は変更されていません。`, { title: '推敲に失敗しました' });
+            }
+        } finally {
+            clearInterval(timer);
+            st.running = false;
+            this.abort = null;
+            this.el.classList.remove('is-running');
+            this.progressEl.hidden = true;
+            await this.render();
+        }
+    }
+
+    cancelRefine() {
+        if (!this.abort) return;
+        requestStop();
+        this.abort.abort();
+    }
+
+    rememberInstruction(text) {
+        const list = (this.settings.recentInstructions ?? []).filter((x) => x !== text);
+        list.unshift(text);
+        this.settings.recentInstructions = list.slice(0, 8);
+        this.app.deps.saveSettings();
+    }
+
+    showResult(r) {
+        this.state.lastResult = r;
+        const showRaw = r.raw ? button('AIの応答を表示', { size: 'sm', icon: 'fa-code', onClick: () => this.showRaw(r.raw) }) : null;
+        let content;
+        if (r.kind === 'ok') {
+            const missing = r.coverage.total - r.coverage.matched;
+            content = [
+                h('div.sv-result__title.is-ok', null, icon('fa-circle-check'), `${versionLabel(r.version)} を作成`),
+                h('div.sv-result__stats', null,
+                    h('span', null, h('b', null, String(r.changedIds.length)), '件のメッセージ'),
+                    h('span', null, h('b', null, String(r.coverage.total)), '箇所の変更'),
+                    h('span', { class: missing ? 'is-warn' : undefined }, '理由 ', h('b', null, `${r.coverage.matched}/${r.coverage.total}`))),
+                h('div.sv-result__actions', null,
+                    button('最初の変更へ', { size: 'sm', icon: 'fa-arrow-down', onClick: () => { this.state.hunkCursor = -1; this.navigate(1, true); } }),
+                    showRaw),
+            ];
+        } else if (r.kind === 'nochange') {
+            content = [h('div.sv-result__title', null, icon('fa-circle-info'), '変更はありませんでした'), h('div.sv-result__actions', null, showRaw)];
+        } else {
+            content = [
+                h('div.sv-result__title.is-error', null, icon('fa-circle-xmark'), '推敲に失敗しました'),
+                h('p.sv-small', null, r.message),
+                h('p.sv-muted.sv-small', null, '本文は変更されていません。'),
+                h('div.sv-result__actions', null, showRaw),
+            ];
+        }
+        const warn = r.warnings?.length ? h('ul.sv-result__warnings', null, r.warnings.map((w) => h('li', null, w))) : null;
+        this.resultEl.hidden = false;
+        this.resultEl.className = `sv-result sv-result--${r.kind}`;
+        this.resultEl.replaceChildren(...[...content, warn].filter(Boolean));
+    }
+
+    showRaw(raw) {
+        openDialog({
+            title: 'AIの応答（生データ）',
+            body: h('textarea.sv-input.sv-textarea.sv-raw', { readonly: true, value: raw, rows: 18, spellcheck: false }),
+            width: 'min(820px, 96vw)',
+            actions: [{ label: '閉じる', variant: 'primary', value: true }],
+        });
+    }
+
+    /* -------------------------------------------------------------------- */
+    /* Lifecycle                                                             */
+    /* -------------------------------------------------------------------- */
+
+    async dispose() {
+        if (this.state.running) {
+            const ok = await confirmDialog({ title: '推敲中です', message: '推敲を中断して閉じますか？本文は変更されません。', confirmLabel: '中断して閉じる', danger: true });
+            if (!ok) return false;
+            this.cancelRefine();
+        }
+        closePopover();
+        try {
+            await this.session.flush();
+            await this.session.commitManual('編集の確定');
+        } catch (err) {
+            const ok = await confirmDialog({
+                title: '保存に失敗しました',
+                message: `編集内容を保存できませんでした（${err.message}）。閉じると直近の変更が失われる可能性があります。閉じますか？`,
+                confirmLabel: '閉じる',
+                danger: true,
+            });
+            if (!ok) return false;
+        }
+        this.unsubSave?.();
+        this.renderHistoryDebounced.cancel();
+        return true;
+    }
+}
+
+function autoSize(ta) {
+    if (!ta.isConnected) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${ta.scrollHeight + 2}px`;
+}
