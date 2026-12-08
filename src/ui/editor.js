@@ -1144,9 +1144,10 @@ export class EditorView {
         const regex = this.settings.applyRegex === false
             ? { texts: baseTexts, changedIds: [], available: false }
             : await regexPromptTexts(this.scene, baseTexts);
-        const { taskText } = buildPrompt({
+        const { taskText, history } = buildPrompt({
             scene: this.scene, texts: regex.texts, targetIds, method: st.method, instruction,
             settings: { systemPrompt: this.settings.systemPrompt, autoGuide: this.settings.autoGuide },
+            format: this.settings.sceneFormat || 'history',
         });
         const responseLength = pickResponseLength(Number(this.settings.responseLength) || 0);
         const profileId = this.activeProfileId();
@@ -1157,7 +1158,7 @@ export class EditorView {
         const preset = usesChatCompletion ? resolvePreset(this.settings.preset, profileId) : null;
         const markers = preset ? await gatherMarkerData(this.scene) : null;
         const layout = this.settings.promptLayout || 'standard';
-        const messages = assembleMessages({ preset: presetPromptMessages(preset?.data, markers), taskText, layout });
+        const messages = assembleMessages({ preset: presetPromptMessages(preset?.data, markers), history, taskText, layout });
         const streamSetting = this.settings.stream || 'auto';
         const stream = usesChatCompletion && (streamSetting === 'on' || (streamSetting === 'auto' && streamingDefault()));
         // A named preset (not the live one) contributes its sampling settings too.
@@ -1263,7 +1264,7 @@ export class EditorView {
             `API: ${ctx.mainApi ?? '?'} / source: ${cc.chat_completion_source ?? '?'} / model: ${(() => { try { return ctx.getChatCompletionModel?.(cc) ?? '?'; } catch { return '?'; } })()}`,
             `reverse proxy: ${cc.reverse_proxy ? 'yes' : 'no'} / post-processing: ${cc.custom_prompt_post_processing || 'none'}`,
             `profile: ${req.profileId ? 'yes' : 'no'} / preset: ${req.presetName ?? 'none'} / layout: ${this.settings.promptLayout || 'standard'}`,
-            `regex: ${this.settings.applyRegex === false ? 'off' : `on (${req.regexChanged ?? 0} msgs changed)`} / stream: ${req.stream ? 'on' : 'off'} / response length: ${req.responseLength ?? 'preset'} / notify extensions: ${this.settings.notifyExtensions ? 'on' : 'off'}`,
+            `scene format: ${this.settings.sceneFormat || 'history'} / regex: ${this.settings.applyRegex === false ? 'off' : `on (${req.regexChanged ?? 0} msgs changed)`} / stream: ${req.stream ? 'on' : 'off'} / response length: ${req.responseLength ?? 'preset'} / notify extensions: ${this.settings.notifyExtensions ? 'on' : 'off'}`,
             `messages: ${(req.messages ?? []).map((m) => `${m.role}(${m.content.length})`).join(' → ')}`,
             `error: ${r.message}`,
             `AI response head: ${truncate(String(r.raw ?? '').replace(/\s+/g, ' '), 300) || '(none)'}`,

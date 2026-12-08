@@ -15,7 +15,7 @@ import { h, icon, toast, openDialog, tagInput, applyThemeClass } from './src/ui/
 import { formatDate, parseTags, truncate } from './src/util.js';
 import { listProfiles, listPresetNames, PRESET_CURRENT, PRESET_NONE, CONNECTION_CURRENT } from './src/connection.js';
 
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 
 const DEFAULT_SETTINGS = Object.freeze({
     storage: 'server',
@@ -27,6 +27,7 @@ const DEFAULT_SETTINGS = Object.freeze({
     stream: 'auto',
     notifyExtensions: false,
     applyRegex: true,
+    sceneFormat: 'history',
     systemPrompt: '',
     autoGuide: '',
     diffDefault: true,
@@ -333,9 +334,18 @@ function addSettingsPanel() {
     });
     setTimeout(refreshLists, 1500);
 
+    const formatSel = h('select.text_pole',
+        null,
+        h('option', { value: 'history' }, 'チャット履歴として送る（通常チャットと同じ）'),
+        h('option', { value: 'single' }, '1つのメッセージにまとめて送る'));
+    formatSel.value = s.sceneFormat || 'history';
+    formatSel.addEventListener('change', () => {
+        s.sceneFormat = formatSel.value;
+        saveSettings();
+    });
     const layoutSel = h('select.text_pole',
         null,
-        h('option', { value: 'standard' }, '通常チャットと同じ（チャット履歴の位置に推敲依頼）'),
+        h('option', { value: 'standard' }, '通常チャットと同じ（履歴後のプロンプトは推敲依頼の後）'),
         h('option', { value: 'taskLast' }, '推敲依頼を必ず最後に置く'));
     layoutSel.value = s.promptLayout;
     layoutSel.addEventListener('change', () => {
@@ -408,7 +418,8 @@ function addSettingsPanel() {
                 h('hr.sysHR'),
                 field('推敲に使う接続', profileSel, '接続プロファイル（Connection Manager）を選ぶと、そのAPI・モデル・プリセットで推敲します。'),
                 field('推敲に使うプリセット', presetSel, '通常のチャットと同じく、プリセットの有効なプロンプトを順番どおりに送ります。キャラクター説明・性格・シナリオ・ペルソナの欄はシーンのキャラクターの内容で埋まります。「現在のプリセット」はプロファイル選択時、そのプロファイルのプリセットになります。'),
-                field('プロンプトの並び', layoutSel, '「通常チャットと同じ」: チャット履歴が入る位置に推敲依頼（ユーザーメッセージ）を入れ、その後ろに履歴後のプロンプトが続きます。「必ず最後」: 推敲依頼を最後のユーザーメッセージにします。編集画面の「送信内容を確認」で実際の内容を確認できます。'),
+                field('シーンの送り方', formatSel, '「チャット履歴として送る」: シーンのユーザー発言をユーザー、キャラクターの発言をアシスタントのメッセージとして、通常のチャット履歴と同じ形で送り、その後に推敲の依頼を送ります。各メッセージの先頭には番号の見出し（[#1 名前] など）が付きます。'),
+                field('プロンプトの並び', layoutSel, '「通常チャットと同じ」: シーンの後に推敲依頼（ユーザーメッセージ）を入れ、その後ろに履歴後のプロンプトが続きます。「必ず最後」: 推敲依頼を最後のユーザーメッセージにします。編集画面の「送信内容を確認」で実際の内容を確認できます。'),
                 field('ストリーミング', streamSel, '長い応答でもタイムアウトしにくくなります。通常チャットでストリーミングを使っている場合はそのままにしてください。'),
                 h('label.checkbox_label', null, regexBox, h('span', null, '正規表現（Regex 拡張機能）を適用する')),
                 h('small.sv-st-hint', null, '通常のチャットと同じく、「送信プロンプトを変更」などの正規表現を各メッセージに適用してから送ります。正規表現で取り除いた部分（ステータス欄など）は、推敲後の本文に自動で戻されます。'),

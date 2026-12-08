@@ -27,6 +27,7 @@ export function h(tag, props, ...children) {
             else if (key === 'dataset') Object.assign(el.dataset, value);
             else if (key.startsWith('on') && typeof value === 'function') el.addEventListener(key.slice(2).toLowerCase(), value);
             else if (key === 'html') el.innerHTML = value;
+            else if (key === 'value' && 'value' in el) el.value = value;
             else if (key in el && typeof value !== 'string') el[key] = value;
             else if (value === true) el.setAttribute(key, '');
             else el.setAttribute(key, value);

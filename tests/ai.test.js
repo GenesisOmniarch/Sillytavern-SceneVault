@@ -90,3 +90,9 @@ test('missing reasons are reported as unmatched', () => {
     const cov = reasonCoverage([{ messageId: 'm1', oldText: 'AAA', newText: 'BBB', hunks }], []);
     assert.deepEqual(cov, { total: 1, matched: 0 });
 });
+
+test('a heading echoed by the AI is not kept in the revised text', async () => {
+    const { parseResponse } = await import('../src/ai.js');
+    const p = parseResponse('<revised id="2">\n[#2 Alice]\n本文です。\n</revised>');
+    assert.equal(p.revised.get(2), '本文です。');
+});

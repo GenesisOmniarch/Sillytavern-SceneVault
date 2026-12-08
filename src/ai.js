@@ -18,8 +18,8 @@ export const DEFAULT_SYSTEM_PROMPT = `あなたは熟練した小説・ロール
 export const DEFAULT_AUTO_GUIDE = '文章表現、描写、構成、テンポ、自然さを総合的に見直し、シーン全体の完成度を高めてください。誤字脱字・不自然な言い回し・重複表現の修正、情景や感情の描写の補強、文のリズムの調整を含みます。';
 
 const FORMAT_RULES = `## 出力形式（厳守）
-推敲対象（target="yes"）のメッセージだけを、次の形式で順番に出力してください。target="no" のメッセージは文脈として読むだけで、出力に含めないでください。
-メッセージの統合・分割・追加・削除はしないでください。
+推敲対象のメッセージだけを、次の形式で順番に出力してください。対象外のメッセージは文脈として読むだけで、出力に含めないでください。
+メッセージの統合・分割・追加・削除はしないでください。メッセージ番号の見出し（[#番号]）は本文に含めないでください。
 
 <revised id="メッセージ番号">
 推敲後のメッセージ本文（全文）
@@ -37,26 +37,53 @@ const FORMAT_RULES = `## 出力形式（厳守）
 
 上記の形式以外の前置き・説明・コードブロックは出力しないでください。`;
 
+export const SCENE_FORMAT_HISTORY = 'history';
+export const SCENE_FORMAT_SINGLE = 'single';
+
+/** Chat role of a scene message when sent as chat history. */
+function historyRole(m) {
+    if (m.role === 'user') return 'user';
+    if (m.role === 'system') return 'system';
+    return 'assistant';
+}
+
+/** Heading put in front of each history message so the AI can refer to it. */
+export function historyHeading(index, m) {
+    return `[#${index + 1}${m.name ? ` ${m.name}` : ''}]`;
+}
+
 /**
- * Builds the system + user prompt.
+ * Builds the refinement request.
+ *
+ * format "history" (default): the scene is sent as chat history — user
+ * messages as user turns, character messages as assistant turns, exactly like
+ * a normal chat — and the task (instructions + output format) follows as a
+ * user message. format "single": the whole scene is embedded in one user
+ * message.
  * @param {object} p
  * @param {any} p.scene
- * @param {Record<string,string>} p.texts     current texts (the base of the refinement)
+ * @param {Record<string,string>} p.texts     texts to send (the base of the refinement)
  * @param {string[]} p.targetIds
  * @param {'auto'|'instruction'} p.method
  * @param {string} p.instruction
  * @param {{systemPrompt?: string, autoGuide?: string}} p.settings
+ * @param {'history'|'single'} [p.format]
+ * @returns {{systemPrompt: string, prompt: string, taskText: string, history: Array<{role:string,content:string}>}}
  */
-export function buildPrompt({ scene, texts, targetIds, method, instruction, settings = {} }) {
+export function buildPrompt({ scene, texts, targetIds, method, instruction, settings = {}, format = SCENE_FORMAT_SINGLE }) {
     const target = new Set(targetIds);
     const total = scene.messages.length;
     const isAll = targetIds.length === total;
     const speakers = [...new Set(scene.messages.map((m) => m.name).filter(Boolean))];
+    const asHistory = format === SCENE_FORMAT_HISTORY;
 
     const systemPrompt = `${(settings.systemPrompt || DEFAULT_SYSTEM_PROMPT).trim()}\n\n${FORMAT_RULES}`;
 
     const lines = [];
     lines.push(`# シーン「${scene.title}」`);
+    if (asHistory) {
+        lines.push(`ここまでのチャット履歴のうち、見出し [#1]〜[#${total}] の付いた全${total}件のメッセージが推敲するシーンです（見出しはメッセージ番号と話者を示すもので、本文には含まれません）。`);
+    }
     if (speakers.length) lines.push(`登場する話者: ${speakers.join('、')}`);
     lines.push('');
     lines.push('# 推敲方針');
@@ -70,32 +97,38 @@ export function buildPrompt({ scene, texts, targetIds, method, instruction, sett
     }
     lines.push('');
     lines.push('# 推敲対象');
+    const nums = scene.messages.map((m, i) => (target.has(m.id) ? i + 1 : null)).filter(Boolean);
     if (isAll) {
         lines.push(`シーン全体（全${total}件のメッセージ）を推敲してください。`);
     } else {
-        const nums = scene.messages.map((m, i) => (target.has(m.id) ? i + 1 : null)).filter(Boolean);
         lines.push(`メッセージ番号 ${nums.join(', ')} のみを推敲してください（${nums.length}/${total}件）。`);
         lines.push('それ以外のメッセージは前後の文脈として参照するだけで、変更も出力もしないでください。');
     }
+
+    const history = [];
+    if (asHistory) {
+        scene.messages.forEach((m, i) => {
+            history.push({ role: historyRole(m), content: `${historyHeading(i, m)}\n${texts[m.id] ?? ''}` });
+        });
+    } else {
+        lines.push('');
+        lines.push('# シーン本文');
+        lines.push('<scene>');
+        scene.messages.forEach((m, i) => {
+            const role = m.role === 'user' ? 'user' : m.role === 'system' ? 'narrator' : 'character';
+            const name = (m.name || role).replace(/"/g, '\'');
+            lines.push(`<msg id="${i + 1}" speaker="${name}" role="${role}" target="${target.has(m.id) ? 'yes' : 'no'}">`);
+            lines.push(texts[m.id] ?? '');
+            lines.push('</msg>');
+        });
+        lines.push('</scene>');
+    }
     lines.push('');
-    lines.push('# シーン本文');
-    lines.push('<scene>');
-    scene.messages.forEach((m, i) => {
-        const role = m.role === 'user' ? 'user' : m.role === 'system' ? 'narrator' : 'character';
-        const name = (m.name || role).replace(/"/g, '\'');
-        lines.push(`<msg id="${i + 1}" speaker="${name}" role="${role}" target="${target.has(m.id) ? 'yes' : 'no'}">`);
-        lines.push(texts[m.id] ?? '');
-        lines.push('</msg>');
-    });
-    lines.push('</scene>');
-    lines.push('');
-    lines.push('指定の出力形式で回答してください。');
+    lines.push(`指定の出力形式（<revised id="番号">…</revised> と <changes>）で、メッセージ番号 ${nums.join(', ')} を出力してください。`);
 
     const prompt = lines.join('\n');
-    // Everything SceneVault needs goes into one final user message, so it works
-    // with presets and with backends that require the last turn to be a user.
     const taskText = `${systemPrompt}\n\n---\n\n${prompt}`;
-    return { systemPrompt, prompt, taskText };
+    return { systemPrompt, prompt, taskText, history };
 }
 
 /** Rough token estimate good enough for warnings (CJK ≈ 1 token / char). */
@@ -124,14 +157,75 @@ export class GenerationCancelled extends Error {
 
 /** Reads a streamed response (ST's generator function) to the end. */
 async function readStream(result, signal, onProgress) {
-    if (typeof result !== 'function') return typeof result === 'string' ? result : result?.content ?? '';
+    if (typeof result !== 'function') return readJson(result);
     let text = '';
     for await (const chunk of result()) {
         if (signal?.aborted) throw new GenerationCancelled();
         text = typeof chunk === 'string' ? chunk : chunk?.text ?? text;
         onProgress?.(text);
     }
+    if (!text.trim()) {
+        throw new EmptyResponseError('AIの応答が空でした（ストリーミング）。安全フィルター等でブロックされた可能性があります。SceneVault の設定でストリーミングを「オフ」にして再実行すると、ブロックの理由が表示されます。', '');
+    }
     return text;
+}
+
+const BLOCK_HINTS = [
+    [/content_filter|safety|prohibited|blocklist|spii|block/i, 'AIの安全フィルターによってブロックされました。'],
+    [/recitation/i, '既存の文章の「復唱」と判定されてブロックされました（Gemini の RECITATION）。'],
+    [/length|max_tokens/i, '応答トークン数の上限に達しました。'],
+];
+
+/** Error for a reply without usable text; `raw` holds the response for display. */
+export class EmptyResponseError extends Error {
+    constructor(message, raw) {
+        super(message);
+        this.name = 'EmptyResponseError';
+        this.raw = raw;
+    }
+}
+
+/**
+ * Extracts the text of a raw (non-streamed) Chat Completion response, and
+ * explains empty replies (finish reason, block reason) instead of failing
+ * silently.
+ */
+function readJson(data) {
+    if (typeof data === 'string') return data;
+    if (data && typeof data === 'object' && !('choices' in data) && typeof data.content === 'string' && !data.candidates) return data.content; // already extracted
+    const ctx = globalThis.SillyTavern?.getContext?.();
+    let text = '';
+    try {
+        text = ctx?.extractMessageFromData ? ctx.extractMessageFromData(data, 'openai') : data?.choices?.[0]?.message?.content ?? '';
+    } catch {
+        text = '';
+    }
+    text = typeof text === 'string' ? text : '';
+    const choice = data?.choices?.[0] ?? {};
+    const reasoning = String(choice.message?.reasoning_content ?? choice.message?.reasoning ?? '');
+    if (text.trim()) return text;
+    // Some proxies put everything into the reasoning field.
+    if (/<revised\b/i.test(reasoning)) return reasoning;
+
+    const reasons = [
+        choice.finish_reason, choice.native_finish_reason,
+        data?.promptFeedback?.blockReason, data?.prompt_feedback?.block_reason,
+        data?.candidates?.[0]?.finishReason,
+        data?.error?.message ?? (typeof data?.error === 'string' ? data.error : null),
+    ].filter((x) => x && x !== 'stop' && x !== 'STOP');
+    const why = reasons.join(' / ');
+    const hint = BLOCK_HINTS.find(([re]) => re.test(why))?.[1] ?? '';
+    const used = data?.usage?.completion_tokens;
+    const parts = ['AIの応答が空でした。'];
+    if (why) parts.push(`理由: ${why}。`);
+    if (hint) parts.push(hint);
+    if (reasoning.trim()) parts.push('（推論だけが返され、本文がありませんでした）');
+    if (used != null) parts.push(`出力トークン: ${used}。`);
+    let raw = '';
+    try {
+        raw = JSON.stringify(data, null, 2).slice(0, 20000);
+    } catch { /* ignore */ }
+    throw new EmptyResponseError(parts.join(''), raw);
 }
 
 const HTTP_HINTS = {
@@ -205,7 +299,7 @@ export async function callModel({ messages, responseLength, signal, profileId = 
     const length = responseLength && responseLength > 0 ? responseLength : null;
     const wrap = (err) => {
         if (signal?.aborted || err?.name === 'AbortError') return new GenerationCancelled();
-        if (err instanceof GenerationCancelled) return err;
+        if (err instanceof GenerationCancelled || err instanceof EmptyResponseError) return err;
         return new Error(describeError(err), { cause: err });
     };
 
@@ -214,7 +308,7 @@ export async function callModel({ messages, responseLength, signal, profileId = 
         const svc = ctx.ConnectionManagerRequestService;
         if (!svc?.sendRequest) throw new Error('接続プロファイルを使うには Connection Manager 拡張機能が必要です。');
         try {
-            const result = await svc.sendRequest(profileId, messages, length ?? undefined, { stream, signal, extractData: true, includePreset: true });
+            const result = await svc.sendRequest(profileId, messages, length ?? undefined, { stream, signal, extractData: stream, includePreset: true });
             return await readStream(result, signal, onProgress);
         } catch (err) {
             throw wrap(err);
@@ -237,7 +331,7 @@ export async function callModel({ messages, responseLength, signal, profileId = 
             // Off by default, since some extensions assume a chat generation is running.
             if (notifyExtensions && types?.CHAT_COMPLETION_SETTINGS_READY) await ctx.eventSource?.emit?.(types.CHAT_COMPLETION_SETTINGS_READY, payload);
             if (signal?.aborted) throw new GenerationCancelled();
-            const result = await ccs.sendRequest(payload, true, signal);
+            const result = await ccs.sendRequest(payload, false, signal);
             return await readStream(result, signal, onProgress);
         } catch (err) {
             throw wrap(err);
@@ -260,7 +354,9 @@ export async function callModel({ messages, responseLength, signal, profileId = 
     try {
         const result = await Promise.race([request, aborted]);
         if (signal?.aborted) throw new GenerationCancelled();
-        return typeof result === 'string' ? result : String(result ?? '');
+        const text = typeof result === 'string' ? result : String(result ?? '');
+        if (!text.trim()) throw new EmptyResponseError('AIの応答が空でした。安全フィルター等でブロックされた可能性があります。', '');
+        return text;
     } catch (err) {
         throw wrap(err);
     } finally {
@@ -344,7 +440,7 @@ export function parseResponse(raw) {
     let m;
     while ((m = re.exec(text))) {
         const num = Number(m[1]);
-        revised.set(num, cleanBody(m[2]));
+        revised.set(num, cleanBody(m[2]).replace(/^\s*\[#\d+[^\]\n]*\]\s*\n/, ''));
         closed.add(num);
     }
 

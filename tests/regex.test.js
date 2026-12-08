@@ -33,3 +33,12 @@ test('replaced placeholders are swapped back when the AI kept them', () => {
 test('no regex change: output is used as is', () => {
     assert.equal(restoreRegexed('abc', 'abc', 'xyz').text, 'xyz');
 });
+
+test('a block at the end stays at the end when the AI appends text', () => {
+    const raw = '森へ行こう。\n<status>HP</status>';
+    const sent = strip(raw);
+    const r = restoreRegexed(raw, sent, `${sent}風が吹いた。\n`);
+    assert.equal(r.text, '森へ行こう。\n風が吹いた。\n<status>HP</status>');
+    const head = '<status>day</status>\n本文。';
+    assert.equal(restoreRegexed(head, strip(head), `前置き。${strip(head)}`).text, '<status>day</status>\n前置き。本文。');
+});

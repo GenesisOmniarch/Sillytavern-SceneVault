@@ -150,11 +150,11 @@ const FILLED_MARKERS = ['worldInfoBefore', 'worldInfoAfter', 'charDescription', 
  * such as dialogue examples are left out.
  * In-chat (depth) prompts go right before the task, or right after it for
  * depth 0, as they would around the last chat message.
- * @returns {{before: Msg[], inChat: Msg[], inChatAfter: Msg[], after: Msg[]}}
+ * @returns {{before: Msg[], newChat: Msg[], inChat: Msg[], inChatAfter: Msg[], after: Msg[]}}
  * @typedef {{role: string, content: string}} Msg
  */
 export function presetPromptMessages(preset, markers = null) {
-    const empty = { before: [], inChat: [], inChatAfter: [], after: [] };
+    const empty = { before: [], newChat: [], inChat: [], inChatAfter: [], after: [] };
     if (!preset || !Array.isArray(preset.prompts)) return empty;
     const orders = Array.isArray(preset.prompt_order) ? preset.prompt_order : [];
     const entry = GLOBAL_ORDER_IDS.map((id) => orders.find((o) => Number(o.character_id) === id)).find(Boolean) ?? orders[0];
@@ -192,27 +192,34 @@ export function presetPromptMessages(preset, markers = null) {
         target().push({ role, content });
     }
     // The "[Start a new Chat]" line that opens the chat history in a normal chat.
-    const newChat = substitute(String(preset.new_chat_prompt ?? '')).trim();
-    if (newChat && order.some((o) => o?.identifier === 'chatHistory' && o.enabled !== false)) inChat.unshift({ role: 'system', content: newChat });
-    return { before, inChat, inChatAfter, after };
+    const newChatText = substitute(String(preset.new_chat_prompt ?? '')).trim();
+    const newChat = newChatText && order.some((o) => o?.identifier === 'chatHistory' && o.enabled !== false) ? [{ role: 'system', content: newChatText }] : [];
+    return { before, newChat, inChat, inChatAfter, after };
 }
 
 /** All prompt messages of a laid-out preset, in order (task excluded). */
 export function presetMessageCount(preset) {
-    return ['before', 'inChat', 'inChatAfter', 'after'].reduce((n, k) => n + (preset?.[k]?.length ?? 0), 0);
+    return ['before', 'newChat', 'inChat', 'inChatAfter', 'after'].reduce((n, k) => n + (preset?.[k]?.length ?? 0), 0);
 }
 
 /**
- * Builds the final message list. "standard": the task sits where the chat
- * history would be (exactly like a normal chat). "taskLast": the task is the
- * very last message, after the post-history prompts.
+ * Builds the final message list, like a normal chat:
+ *   prompts before the history → "[Start a new Chat]" → scene history turns →
+ *   in-chat prompts → task (user) → depth-0 prompts → post-history prompts.
+ * "taskLast" moves the task after the post-history prompts.
+ * @param {object} p
+ * @param {object|null} [p.preset]   result of presetPromptMessages
+ * @param {Array<{role:string,content:string}>} [p.history]  scene as chat turns
+ * @param {string} p.taskText
+ * @param {string} [p.layout]
  */
-export function assembleMessages({ preset = null, taskText, layout = LAYOUT_STANDARD }) {
+export function assembleMessages({ preset = null, history = [], taskText, layout = LAYOUT_STANDARD }) {
     const p = preset ?? {};
     const copy = (list) => (list ?? []).map((m) => ({ role: m.role, content: m.content }));
     const task = { role: 'user', content: taskText };
-    if (layout === LAYOUT_TASK_LAST) return [...copy(p.before), ...copy(p.inChat), ...copy(p.inChatAfter), ...copy(p.after), task];
-    return [...copy(p.before), ...copy(p.inChat), task, ...copy(p.inChatAfter), ...copy(p.after)];
+    const head = [...copy(p.before), ...copy(p.newChat), ...copy(history), ...copy(p.inChat)];
+    if (layout === LAYOUT_TASK_LAST) return [...head, ...copy(p.inChatAfter), ...copy(p.after), task];
+    return [...head, task, ...copy(p.inChatAfter), ...copy(p.after)];
 }
 
 /** Text-completion fallback: one plain prompt string. */

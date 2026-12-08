@@ -130,7 +130,9 @@ export function restoreRegexed(raw, regexed, output) {
         }
         i--;
         if (!ins) {
-            edits.push({ at: mapPoint(toOutput, start), end: null, text: del, order: start });
+            // Blocks at the very start / end of the message stay there.
+            const at = start === 0 ? 0 : start === regexed.length ? output.length : mapPoint(toOutput, start);
+            edits.push({ at, end: null, text: del, order: start });
         } else {
             const range = mapRange(toOutput, start, start + ins.length);
             if (range) edits.push({ at: range[0], end: range[1], text: del, order: start });

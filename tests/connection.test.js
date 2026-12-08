@@ -53,6 +53,8 @@ test('the task takes the chat history slot; taskLast puts it last', () => {
     const p = presetPromptMessages(preset);
     const std = assembleMessages({ preset: p, taskText });
     assert.deepEqual(std.map((m) => m.role), ['system', 'system', 'user', 'system', 'assistant']);
+    const hist = assembleMessages({ preset: p, history: [{ role: 'user', content: 'U' }, { role: 'assistant', content: 'A' }], taskText });
+    assert.deepEqual(hist.map((m) => m.content.slice(0, 4)), ['MAIN', 'U', 'A', 'IN C', taskText.slice(0, 4), 'POST', 'ASSI']);
     assert.match(std[2].content, /<revised id=/);
     assert.match(std[2].content, /<msg id="1"/);
     const last = assembleMessages({ preset: p, taskText, layout: LAYOUT_TASK_LAST });
@@ -65,4 +67,14 @@ test('the task takes the chat history slot; taskLast puts it last', () => {
 test('response length is never capped by SceneVault', () => {
     assert.equal(pickResponseLength(0), null);
     assert.equal(pickResponseLength(65500), 65500);
+});
+
+test('history format: scene as chat turns with headings, task without scene body', () => {
+    const scene = { title: 't', messages: [{ id: 'a', role: 'user', name: 'User' }, { id: 'b', role: 'assistant', name: 'Alice' }, { id: 'c', role: 'system', name: '' }] };
+    const r = buildPrompt({ scene, texts: { a: 'hello', b: 'hi', c: 'rain' }, targetIds: ['b'], method: 'auto', instruction: '', format: 'history' });
+    assert.deepEqual(r.history.map((m) => m.role), ['user', 'assistant', 'system']);
+    assert.equal(r.history[1].content, '[#2 Alice]\nhi');
+    assert.doesNotMatch(r.taskText, /<scene>/);
+    assert.match(r.taskText, /メッセージ番号 2 のみ/);
+    assert.equal(buildPrompt({ scene, texts: {}, targetIds: ['a'], method: 'auto', instruction: '' }).history.length, 0);
 });
