@@ -5,6 +5,7 @@
  */
 
 import { normalizeForMatch } from './util.js';
+import { restoreRegexed } from './regex.js';
 
 export const DEFAULT_SYSTEM_PROMPT = `あなたは熟練した小説・ロールプレイ文章の編集者です。ユーザーとAIキャラクターのやり取りから切り出された「シーン」を推敲します。
 
@@ -417,7 +418,7 @@ function alignEdges(original, revised) {
  * the result is verified before being returned.
  * @returns {{texts: Record<string,string>, changedIds: string[], warnings: string[], changes: any[]}}
  */
-export function applyResult({ scene, baseTexts, targetIds, parsed }) {
+export function applyResult({ scene, baseTexts, promptTexts = null, targetIds, parsed }) {
     const target = new Set(targetIds);
     const texts = { ...baseTexts };
     const warnings = [];
@@ -434,11 +435,22 @@ export function applyResult({ scene, baseTexts, targetIds, parsed }) {
             continue;
         }
         const original = baseTexts[msg.id] ?? '';
-        if (!body.trim() && original.trim()) {
+        // The text as it was sent (after SillyTavern's regex scripts).
+        const sent = promptTexts?.[msg.id] ?? original;
+        if (!body.trim() && sent.trim()) {
             warnings.push(`メッセージ #${num} の出力が空だったため、元の文章を維持しました。`);
             continue;
         }
-        texts[msg.id] = original.trim() ? alignEdges(original, body) : body;
+        const aligned = sent.trim() ? alignEdges(sent, body) : body;
+        if (sent !== original) {
+            const r = restoreRegexed(original, sent, aligned);
+            if (r.lost.length) {
+                warnings.push(`メッセージ #${num}: 正規表現で置き換えて送った部分をAIが書き換えたため、${r.lost.length}か所の元の内容（${r.lost.map((x) => `「${x.length > 30 ? `${x.slice(0, 30)}…` : x}」`).join('、')}）を戻せませんでした。必要なら差分から元に戻してください。`);
+            }
+            texts[msg.id] = r.text;
+        } else {
+            texts[msg.id] = aligned;
+        }
         seen.add(msg.id);
     }
 

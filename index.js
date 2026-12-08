@@ -15,7 +15,7 @@ import { h, icon, toast, openDialog, tagInput, applyThemeClass } from './src/ui/
 import { formatDate, parseTags, truncate } from './src/util.js';
 import { listProfiles, listPresetNames, PRESET_CURRENT, PRESET_NONE, CONNECTION_CURRENT } from './src/connection.js';
 
-const VERSION = '1.2.1';
+const VERSION = '1.3.0';
 
 const DEFAULT_SETTINGS = Object.freeze({
     storage: 'server',
@@ -26,6 +26,7 @@ const DEFAULT_SETTINGS = Object.freeze({
     promptLayout: 'standard',
     stream: 'auto',
     notifyExtensions: false,
+    applyRegex: true,
     systemPrompt: '',
     autoGuide: '',
     diffDefault: true,
@@ -347,6 +348,12 @@ function addSettingsPanel() {
         h('option', { value: 'on' }, 'オン'),
         h('option', { value: 'off' }, 'オフ'));
     streamSel.value = s.stream;
+    const regexBox = h('input', { type: 'checkbox' });
+    regexBox.checked = s.applyRegex !== false;
+    regexBox.addEventListener('change', () => {
+        s.applyRegex = regexBox.checked;
+        saveSettings();
+    });
     const notifyBox = h('input', { type: 'checkbox' });
     notifyBox.checked = Boolean(s.notifyExtensions);
     notifyBox.addEventListener('change', () => {
@@ -403,6 +410,8 @@ function addSettingsPanel() {
                 field('推敲に使うプリセット', presetSel, '通常のチャットと同じく、プリセットの有効なプロンプトを順番どおりに送ります。キャラクター説明・性格・シナリオ・ペルソナの欄はシーンのキャラクターの内容で埋まります。「現在のプリセット」はプロファイル選択時、そのプロファイルのプリセットになります。'),
                 field('プロンプトの並び', layoutSel, '「通常チャットと同じ」: チャット履歴が入る位置に推敲依頼（ユーザーメッセージ）を入れ、その後ろに履歴後のプロンプトが続きます。「必ず最後」: 推敲依頼を最後のユーザーメッセージにします。編集画面の「送信内容を確認」で実際の内容を確認できます。'),
                 field('ストリーミング', streamSel, '長い応答でもタイムアウトしにくくなります。通常チャットでストリーミングを使っている場合はそのままにしてください。'),
+                h('label.checkbox_label', null, regexBox, h('span', null, '正規表現（Regex 拡張機能）を適用する')),
+                h('small.sv-st-hint', null, '通常のチャットと同じく、「送信プロンプトを変更」などの正規表現を各メッセージに適用してから送ります。正規表現で取り除いた部分（ステータス欄など）は、推敲後の本文に自動で戻されます。'),
                 h('label.checkbox_label', null, notifyBox, h('span', null, '他の拡張機能にリクエストを渡す（上級者向け）')),
                 h('small.sv-st-hint', null, '送信内容を書き換える拡張機能を通常チャットで使っている場合だけオンにしてください。オフの方が SillyTavern や他の拡張機能への影響がありません。'),
                 field('応答トークン数（0 = プリセット／SillyTavern の設定に従う）', lenInput, 'SceneVault 側では上限を設けません。0 以外を入れたときだけその値を使います。'),

@@ -9,6 +9,7 @@ import { buildPrompt, callModel, parseResponse, applyResult, findReasons, reason
 import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
 import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData, describeRoute, listProfiles, CONNECTION_CURRENT, PRESET_CURRENT } from '../connection.js';
 import { formatDate, formatRelative, truncate, debounce } from '../util.js';
+import { promptTexts as regexPromptTexts } from '../regex.js';
 
 const KIND_LABELS = { replace: '置換', insert: '追加', delete: '削除' };
 const METHOD_LABELS = { auto: '自動改善', instruction: '自由指示' };
@@ -1046,7 +1047,7 @@ export class EditorView {
             toast('error', err.message, { title: '推敲を開始できません' });
             return;
         }
-        const { messages, profileId, stream, presetData, responseLength } = request;
+        const { messages, profileId, stream, presetData, responseLength, promptTexts } = request;
         this.lastRequest = request;
         this.currentProfileId = profileId;
 
@@ -1082,7 +1083,7 @@ export class EditorView {
                 err.raw = raw;
                 throw err;
             }
-            const result = applyResult({ scene: this.scene, baseTexts, targetIds, parsed });
+            const result = applyResult({ scene: this.scene, baseTexts, promptTexts, targetIds, parsed });
             if (!result.changedIds.length) {
                 this.showResult({ kind: 'nochange', warnings: result.warnings, raw });
                 toast('info', 'AIによる変更はありませんでした。本文はそのままです。');
@@ -1139,8 +1140,12 @@ export class EditorView {
      */
     async buildRequest({ targetIds, instruction, baseTexts }) {
         const st = this.state;
+        // Messages go through SillyTavern's regex scripts exactly as in a normal chat prompt.
+        const regex = this.settings.applyRegex === false
+            ? { texts: baseTexts, changedIds: [], available: false }
+            : await regexPromptTexts(this.scene, baseTexts);
         const { taskText } = buildPrompt({
-            scene: this.scene, texts: baseTexts, targetIds, method: st.method, instruction,
+            scene: this.scene, texts: regex.texts, targetIds, method: st.method, instruction,
             settings: { systemPrompt: this.settings.systemPrompt, autoGuide: this.settings.autoGuide },
         });
         const responseLength = pickResponseLength(Number(this.settings.responseLength) || 0);
@@ -1157,7 +1162,7 @@ export class EditorView {
         const stream = usesChatCompletion && (streamSetting === 'on' || (streamSetting === 'auto' && streamingDefault()));
         // A named preset (not the live one) contributes its sampling settings too.
         const presetData = !profileId && this.settings.preset && this.settings.preset !== PRESET_CURRENT ? preset?.data ?? null : null;
-        return { messages, profileId, stream, presetData, responseLength, presetName: preset?.name ?? null };
+        return { messages, profileId, stream, presetData, responseLength, presetName: preset?.name ?? null, promptTexts: regex.texts, regexChanged: regex.changedIds.length };
     }
 
     /** Shows the messages that would be sent for the current settings. */
@@ -1170,6 +1175,7 @@ export class EditorView {
             const body = h('div.sv-preview-req', null,
                 h('p.sv-muted.sv-small', null,
                     `${req.messages.length}件のメッセージ · 約${total.toLocaleString()}文字 · ${req.stream ? 'ストリーミング' : '一括受信'}`,
+                    ` · 正規表現 ${this.settings.applyRegex === false ? 'オフ' : `適用（${req.regexChanged}件のメッセージに作用）`}`,
                     req.presetName ? ` · プリセット「${req.presetName}」` : ' · プリセットなし'),
                 ...req.messages.map((m) => h('details.sv-preview-req__msg', null,
                     h('summary', null, h('span.sv-badge', null, m.role), ` ${truncate(m.content.replace(/\s+/g, ' '), 80)}`),
@@ -1257,7 +1263,7 @@ export class EditorView {
             `API: ${ctx.mainApi ?? '?'} / source: ${cc.chat_completion_source ?? '?'} / model: ${(() => { try { return ctx.getChatCompletionModel?.(cc) ?? '?'; } catch { return '?'; } })()}`,
             `reverse proxy: ${cc.reverse_proxy ? 'yes' : 'no'} / post-processing: ${cc.custom_prompt_post_processing || 'none'}`,
             `profile: ${req.profileId ? 'yes' : 'no'} / preset: ${req.presetName ?? 'none'} / layout: ${this.settings.promptLayout || 'standard'}`,
-            `stream: ${req.stream ? 'on' : 'off'} / response length: ${req.responseLength ?? 'preset'} / notify extensions: ${this.settings.notifyExtensions ? 'on' : 'off'}`,
+            `regex: ${this.settings.applyRegex === false ? 'off' : `on (${req.regexChanged ?? 0} msgs changed)`} / stream: ${req.stream ? 'on' : 'off'} / response length: ${req.responseLength ?? 'preset'} / notify extensions: ${this.settings.notifyExtensions ? 'on' : 'off'}`,
             `messages: ${(req.messages ?? []).map((m) => `${m.role}(${m.content.length})`).join(' → ')}`,
             `error: ${r.message}`,
             `AI response head: ${truncate(String(r.raw ?? '').replace(/\s+/g, ' '), 300) || '(none)'}`,

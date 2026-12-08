@@ -1,6 +1,6 @@
 {
     "name": "sillytavern-scenevault",
-    "version": "1.2.1",
+    "version": "1.3.0",
     "private": true,
     "description": "SceneVault — save, refine and export favourite scenes from SillyTavern chats.",
     "type": "module",
