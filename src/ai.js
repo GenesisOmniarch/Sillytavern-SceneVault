@@ -133,13 +133,33 @@ async function readStream(result, signal, onProgress) {
     return text;
 }
 
-function describeError(err) {
+const HTTP_HINTS = {
+    400: 'リクエストが拒否されました（形式・内容・長さのいずれかが受け付けられていません）',
+    401: '認証に失敗しました（APIキー／パスワードを確認してください）',
+    403: 'アクセスが拒否されました',
+    404: '接続先が見つかりません（URL・モデル名を確認してください）',
+    408: 'タイムアウトしました',
+    413: 'リクエストが大きすぎます（部分修正で対象を絞ってください）',
+    429: '利用制限に達しました（しばらく待ってから再実行してください）',
+    500: '接続先でエラーが発生しました',
+    502: '接続先に届きませんでした／接続が切れました',
+    503: '接続先が利用できません（混雑・メンテナンス中）',
+    504: '接続先がタイムアウトしました',
+};
+const STATUS_TEXT = { 'Bad Request': 400, Unauthorized: 401, Forbidden: 403, 'Not Found': 404, 'Request Timeout': 408, 'Payload Too Large': 413, 'Too Many Requests': 429, 'Internal Server Error': 500, 'Bad Gateway': 502, 'Service Unavailable': 503, 'Gateway Timeout': 504 };
+
+export function describeError(err) {
     const parts = [];
     for (let e = err; e && parts.length < 4; e = e.cause) {
         const m = e instanceof Error ? e.message : typeof e === 'object' ? JSON.stringify(e) : String(e);
-        if (m && !parts.includes(m)) parts.push(m);
+        if (m && !parts.includes(m) && m !== 'API request failed') parts.push(m);
     }
-    return parts.join(': ') || 'AIへのリクエストに失敗しました';
+    let text = parts.join(': ') || 'AIへのリクエストに失敗しました';
+    const status = Number((text.match(/status (\d{3})/) || [])[1]) || STATUS_TEXT[text.trim()];
+    if (status) {
+        text = `HTTP ${status}${HTTP_HINTS[status] ? ` — ${HTTP_HINTS[status]}` : ''}（${text}）。接続先からの詳しいエラー内容は SillyTavern のサーバー画面（ターミナル）に表示されています。`;
+    }
+    return text;
 }
 
 const SAMPLING_KEYS = ['temperature', 'frequency_penalty', 'presence_penalty', 'top_p', 'top_k', 'top_a', 'min_p', 'repetition_penalty', 'openai_max_tokens', 'seed', 'reasoning_effort', 'verbosity'];
@@ -178,7 +198,7 @@ export function streamingDefault() {
  * @param {object|null} [p.presetData]   sampling settings of a named preset (null = current)
  * @param {(text: string) => void} [p.onProgress]
  */
-export async function callModel({ messages, responseLength, signal, profileId = null, stream = false, presetData = null, onProgress }) {
+export async function callModel({ messages, responseLength, signal, profileId = null, stream = false, presetData = null, notifyExtensions = false, onProgress }) {
     const ctx = globalThis.SillyTavern?.getContext?.();
     if (!ctx) throw new Error('SillyTavern のコンテキストが取得できません');
     const length = responseLength && responseLength > 0 ? responseLength : null;
@@ -212,8 +232,9 @@ export async function callModel({ messages, responseLength, signal, profileId = 
             if (length) override.max_tokens = length;
             const payload = await ccs.presetToGeneratePayload(samplingOnly(presetData), {}, override);
             const types = ctx.eventTypes ?? ctx.event_types;
-            // Same hook a normal chat request goes through (other extensions may adjust the payload).
-            if (types?.CHAT_COMPLETION_SETTINGS_READY) await ctx.eventSource?.emit?.(types.CHAT_COMPLETION_SETTINGS_READY, payload);
+            // Optional: let other extensions adjust the payload like for a normal chat.
+            // Off by default, since some extensions assume a chat generation is running.
+            if (notifyExtensions && types?.CHAT_COMPLETION_SETTINGS_READY) await ctx.eventSource?.emit?.(types.CHAT_COMPLETION_SETTINGS_READY, payload);
             if (signal?.aborted) throw new GenerationCancelled();
             const result = await ccs.sendRequest(payload, true, signal);
             return await readStream(result, signal, onProgress);

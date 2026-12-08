@@ -1047,6 +1047,7 @@ export class EditorView {
             return;
         }
         const { messages, profileId, stream, presetData, responseLength } = request;
+        this.lastRequest = request;
         this.currentProfileId = profileId;
 
         st.running = true;
@@ -1069,6 +1070,7 @@ export class EditorView {
         try {
             raw = await callModel({
                 messages, responseLength, signal: this.abort.signal, profileId, stream, presetData,
+                notifyExtensions: Boolean(this.settings.notifyExtensions),
                 onProgress: (text) => (received = text.length),
             });
             if (this.scene.headVersionId !== baseVersionId || this.session.isDirty()) {
@@ -1148,7 +1150,7 @@ export class EditorView {
             ? (listProfiles().find((p) => p.id === profileId)?.api ?? 'openai') !== 'textgenerationwebui'
             : ctx.mainApi === 'openai';
         const preset = usesChatCompletion ? resolvePreset(this.settings.preset, profileId) : null;
-        const markers = preset ? await gatherMarkerData(this.scene, baseTexts) : null;
+        const markers = preset ? await gatherMarkerData(this.scene) : null;
         const layout = this.settings.promptLayout || 'standard';
         const messages = assembleMessages({ preset: presetPromptMessages(preset?.data, markers), taskText, layout });
         const streamSetting = this.settings.stream || 'auto';
@@ -1228,13 +1230,45 @@ export class EditorView {
                 h('p.sv-small', null, r.message),
                 said ? h('div.sv-result__said', null, h('div.sv-muted.sv-small', null, 'AIの応答（先頭）:'), h('pre', null, truncate(said, 400))) : null,
                 h('p.sv-muted.sv-small', null, '本文は変更されていません。'),
-                h('div.sv-result__actions', null, showRaw, button('送信内容を確認', { size: 'sm', icon: 'fa-eye', onClick: () => this.previewRequest() })),
+                h('div.sv-result__actions', null, showRaw,
+                    button('送信内容を確認', { size: 'sm', icon: 'fa-eye', onClick: () => this.previewRequest() }),
+                    button('診断情報をコピー', { size: 'sm', icon: 'fa-copy', onClick: () => this.copyDiagnostics(r) })),
             ];
         }
         const warn = r.warnings?.length ? h('ul.sv-result__warnings', null, r.warnings.map((w) => h('li', null, w))) : null;
         this.resultEl.hidden = false;
         this.resultEl.className = `sv-result sv-result--${r.kind}`;
         this.resultEl.replaceChildren(...[...content, warn].filter(Boolean));
+    }
+
+    /** Copies a privacy-safe summary of the failed request (no keys, URLs or scene text). */
+    async copyDiagnostics(r) {
+        const ctx = globalThis.SillyTavern?.getContext?.() ?? {};
+        const cc = ctx.chatCompletionSettings ?? {};
+        const req = this.lastRequest ?? {};
+        let stVersion = '?';
+        try {
+            const v = await (await fetch('/version')).json();
+            stVersion = `${v.pkgVersion ?? '?'}${v.gitBranch ? ` (${v.gitBranch})` : ''}`;
+        } catch { /* ignore */ }
+        const lines = [
+            `SceneVault: ${globalThis.SceneVault?.version ?? '?'}`,
+            `SillyTavern: ${stVersion}`,
+            `API: ${ctx.mainApi ?? '?'} / source: ${cc.chat_completion_source ?? '?'} / model: ${(() => { try { return ctx.getChatCompletionModel?.(cc) ?? '?'; } catch { return '?'; } })()}`,
+            `reverse proxy: ${cc.reverse_proxy ? 'yes' : 'no'} / post-processing: ${cc.custom_prompt_post_processing || 'none'}`,
+            `profile: ${req.profileId ? 'yes' : 'no'} / preset: ${req.presetName ?? 'none'} / layout: ${this.settings.promptLayout || 'standard'}`,
+            `stream: ${req.stream ? 'on' : 'off'} / response length: ${req.responseLength ?? 'preset'} / notify extensions: ${this.settings.notifyExtensions ? 'on' : 'off'}`,
+            `messages: ${(req.messages ?? []).map((m) => `${m.role}(${m.content.length})`).join(' → ')}`,
+            `error: ${r.message}`,
+            `AI response head: ${truncate(String(r.raw ?? '').replace(/\s+/g, ' '), 300) || '(none)'}`,
+        ];
+        const text = lines.join('\n');
+        try {
+            await navigator.clipboard.writeText(text);
+            toast('success', '診断情報をコピーしました。APIキーやシーン本文は含まれていません。');
+        } catch {
+            openDialog({ title: '診断情報', body: h('textarea.sv-input.sv-textarea.sv-raw', { readonly: true, value: text, rows: 12 }), actions: [{ label: '閉じる', variant: 'primary', value: true }] });
+        }
     }
 
     showRaw(raw) {

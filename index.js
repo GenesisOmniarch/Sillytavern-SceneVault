@@ -15,7 +15,7 @@ import { h, icon, toast, openDialog, tagInput, applyThemeClass } from './src/ui/
 import { formatDate, parseTags, truncate } from './src/util.js';
 import { listProfiles, listPresetNames, PRESET_CURRENT, PRESET_NONE, CONNECTION_CURRENT } from './src/connection.js';
 
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 
 const DEFAULT_SETTINGS = Object.freeze({
     storage: 'server',
@@ -25,6 +25,7 @@ const DEFAULT_SETTINGS = Object.freeze({
     preset: '__current__',
     promptLayout: 'standard',
     stream: 'auto',
+    notifyExtensions: false,
     systemPrompt: '',
     autoGuide: '',
     diffDefault: true,
@@ -346,6 +347,12 @@ function addSettingsPanel() {
         h('option', { value: 'on' }, 'オン'),
         h('option', { value: 'off' }, 'オフ'));
     streamSel.value = s.stream;
+    const notifyBox = h('input', { type: 'checkbox' });
+    notifyBox.checked = Boolean(s.notifyExtensions);
+    notifyBox.addEventListener('change', () => {
+        s.notifyExtensions = notifyBox.checked;
+        saveSettings();
+    });
     streamSel.addEventListener('change', () => {
         s.stream = streamSel.value;
         saveSettings();
@@ -393,9 +400,11 @@ function addSettingsPanel() {
                 field('配色', themeSel),
                 h('hr.sysHR'),
                 field('推敲に使う接続', profileSel, '接続プロファイル（Connection Manager）を選ぶと、そのAPI・モデル・プリセットで推敲します。'),
-                field('推敲に使うプリセット', presetSel, '通常のチャットと同じく、プリセットの有効なプロンプトを順番どおりに送ります。キャラクター説明・性格・シナリオ・ペルソナ・ワールド情報の欄はシーンのキャラクターの内容で埋まります。「現在のプリセット」はプロファイル選択時、そのプロファイルのプリセットになります。'),
+                field('推敲に使うプリセット', presetSel, '通常のチャットと同じく、プリセットの有効なプロンプトを順番どおりに送ります。キャラクター説明・性格・シナリオ・ペルソナの欄はシーンのキャラクターの内容で埋まります。「現在のプリセット」はプロファイル選択時、そのプロファイルのプリセットになります。'),
                 field('プロンプトの並び', layoutSel, '「通常チャットと同じ」: チャット履歴が入る位置に推敲依頼（ユーザーメッセージ）を入れ、その後ろに履歴後のプロンプトが続きます。「必ず最後」: 推敲依頼を最後のユーザーメッセージにします。編集画面の「送信内容を確認」で実際の内容を確認できます。'),
                 field('ストリーミング', streamSel, '長い応答でもタイムアウトしにくくなります。通常チャットでストリーミングを使っている場合はそのままにしてください。'),
+                h('label.checkbox_label', null, notifyBox, h('span', null, '他の拡張機能にリクエストを渡す（上級者向け）')),
+                h('small.sv-st-hint', null, '送信内容を書き換える拡張機能を通常チャットで使っている場合だけオンにしてください。オフの方が SillyTavern や他の拡張機能への影響がありません。'),
                 field('応答トークン数（0 = プリセット／SillyTavern の設定に従う）', lenInput, 'SceneVault 側では上限を設けません。0 以外を入れたときだけその値を使います。'),
                 field('推敲の方針（空欄 = 既定）', promptArea, '最後のユーザーメッセージ内に含めて送ります。出力形式の指定は自動で付加されます。'),
                 field('「自動改善」の方針（空欄 = 既定）', guideArea),
@@ -462,7 +471,7 @@ async function init() {
         const el = document.getElementById('sv-st-status');
         if (el) el.textContent = `初期化エラー: ${err.message}`;
     }
-    globalThis.SceneVault = { open: openLibrary, select: () => state.selection.start() };
+    globalThis.SceneVault = { version: VERSION, open: openLibrary, select: () => state.selection.start() };
 }
 
 // Third-party extensions are loaded after the app is ready; still guard for early loads.

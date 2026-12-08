@@ -6,7 +6,7 @@
  * - Preset: the request is laid out like a normal SillyTavern chat. The
  *   enabled prompts of the Chat Completion preset are sent in the preset's
  *   order and roles; its markers (character description, personality,
- *   scenario, persona, world info) are filled from the scene's character, and
+ *   scenario, persona) are filled from the scene's character, and
  *   the refinement task (instructions + scene) takes the place of the chat
  *   history as a *user* message.
  * - Layout "taskLast" instead moves the task after the post-history prompts so
@@ -100,10 +100,11 @@ function formatWith(format, macro, value, substitute) {
  * Collects what a normal chat would put into the preset's markers, for the
  * scene's own character (not necessarily the chat that is open now).
  * Every part is optional: anything unavailable is simply left out.
+ * World info is not scanned: that would run SillyTavern's lorebook engine
+ * outside of a real chat generation.
  * @param {object} scene
- * @param {Record<string,string>} texts  message texts (used to scan world info)
  */
-export async function gatherMarkerData(scene, texts) {
+export async function gatherMarkerData(scene) {
     const c = ctx();
     const names = { user: scene?.source?.userName || c?.name1 || '', char: scene?.source?.characterName || c?.name2 || '' };
     const substitute = (s) => {
@@ -136,18 +137,6 @@ export async function gatherMarkerData(scene, texts) {
         }
     } catch (e) {
         console.warn('[SceneVault] character fields unavailable', e);
-    }
-    // World info is scanned against the scene text, only for the open chat's character.
-    try {
-        if (isCurrent && typeof c.getWorldInfoPrompt === 'function' && scene?.messages?.length) {
-            const lines = scene.messages.map((m) => `${m.name ?? ''}: ${texts?.[m.id] ?? ''}`).reverse();
-            const wi = await c.getWorldInfoPrompt(lines, Number(c.maxContext) || 8192, true);
-            const fmt = (v) => (v ? (settings.wi_format && settings.wi_format.includes('{0}') ? settings.wi_format.replace('{0}', v) : v) : '');
-            data.fields.worldInfoBefore = fmt(String(wi?.worldInfoBefore ?? '').trim());
-            data.fields.worldInfoAfter = fmt(String(wi?.worldInfoAfter ?? '').trim());
-        }
-    } catch (e) {
-        console.warn('[SceneVault] world info unavailable', e);
     }
     return data;
 }
