@@ -15,7 +15,7 @@ import { h, icon, toast, openDialog, tagInput, applyThemeClass } from './src/ui/
 import { formatDate, parseTags, truncate } from './src/util.js';
 import { listProfiles, listPresetNames, PRESET_CURRENT, PRESET_NONE, CONNECTION_CURRENT } from './src/connection.js';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 
 const DEFAULT_SETTINGS = Object.freeze({
     storage: 'server',
@@ -23,6 +23,8 @@ const DEFAULT_SETTINGS = Object.freeze({
     responseLength: 0,
     connectionProfile: '__current__',
     preset: '__current__',
+    promptLayout: 'standard',
+    stream: 'auto',
     systemPrompt: '',
     autoGuide: '',
     diffDefault: true,
@@ -329,6 +331,26 @@ function addSettingsPanel() {
     });
     setTimeout(refreshLists, 1500);
 
+    const layoutSel = h('select.text_pole',
+        null,
+        h('option', { value: 'standard' }, '通常チャットと同じ（チャット履歴の位置に推敲依頼）'),
+        h('option', { value: 'taskLast' }, '推敲依頼を必ず最後に置く'));
+    layoutSel.value = s.promptLayout;
+    layoutSel.addEventListener('change', () => {
+        s.promptLayout = layoutSel.value;
+        saveSettings();
+    });
+    const streamSel = h('select.text_pole',
+        null,
+        h('option', { value: 'auto' }, 'SillyTavern の設定に従う'),
+        h('option', { value: 'on' }, 'オン'),
+        h('option', { value: 'off' }, 'オフ'));
+    streamSel.value = s.stream;
+    streamSel.addEventListener('change', () => {
+        s.stream = streamSel.value;
+        saveSettings();
+    });
+
     const promptArea = h('textarea.text_pole.textarea_compact', { rows: 6, placeholder: DEFAULT_SYSTEM_PROMPT });
     promptArea.value = s.systemPrompt;
     promptArea.addEventListener('input', () => {
@@ -371,7 +393,9 @@ function addSettingsPanel() {
                 field('配色', themeSel),
                 h('hr.sysHR'),
                 field('推敲に使う接続', profileSel, '接続プロファイル（Connection Manager）を選ぶと、そのAPI・モデル・プリセットで推敲します。'),
-                field('推敲に使うプリセット', presetSel, 'Chat Completion プリセットの有効なプロンプト（メイン・脱獄など）を先頭に送ります。「現在のプリセット」はプロファイル選択時、そのプロファイルのプリセットになります。推敲の依頼は必ず最後のユーザーメッセージとして送られます。'),
+                field('推敲に使うプリセット', presetSel, '通常のチャットと同じく、プリセットの有効なプロンプトを順番どおりに送ります。キャラクター説明・性格・シナリオ・ペルソナ・ワールド情報の欄はシーンのキャラクターの内容で埋まります。「現在のプリセット」はプロファイル選択時、そのプロファイルのプリセットになります。'),
+                field('プロンプトの並び', layoutSel, '「通常チャットと同じ」: チャット履歴が入る位置に推敲依頼（ユーザーメッセージ）を入れ、その後ろに履歴後のプロンプトが続きます。「必ず最後」: 推敲依頼を最後のユーザーメッセージにします。編集画面の「送信内容を確認」で実際の内容を確認できます。'),
+                field('ストリーミング', streamSel, '長い応答でもタイムアウトしにくくなります。通常チャットでストリーミングを使っている場合はそのままにしてください。'),
                 field('応答トークン数（0 = プリセット／SillyTavern の設定に従う）', lenInput, 'SceneVault 側では上限を設けません。0 以外を入れたときだけその値を使います。'),
                 field('推敲の方針（空欄 = 既定）', promptArea, '最後のユーザーメッセージ内に含めて送ります。出力形式の指定は自動で付加されます。'),
                 field('「自動改善」の方針（空欄 = 既定）', guideArea),

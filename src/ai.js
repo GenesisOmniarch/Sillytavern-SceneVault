@@ -121,43 +121,114 @@ export class GenerationCancelled extends Error {
     }
 }
 
+/** Reads a streamed response (ST's generator function) to the end. */
+async function readStream(result, signal, onProgress) {
+    if (typeof result !== 'function') return typeof result === 'string' ? result : result?.content ?? '';
+    let text = '';
+    for await (const chunk of result()) {
+        if (signal?.aborted) throw new GenerationCancelled();
+        text = typeof chunk === 'string' ? chunk : chunk?.text ?? text;
+        onProgress?.(text);
+    }
+    return text;
+}
+
+function describeError(err) {
+    const parts = [];
+    for (let e = err; e && parts.length < 4; e = e.cause) {
+        const m = e instanceof Error ? e.message : typeof e === 'object' ? JSON.stringify(e) : String(e);
+        if (m && !parts.includes(m)) parts.push(m);
+    }
+    return parts.join(': ') || 'AIへのリクエストに失敗しました';
+}
+
+const SAMPLING_KEYS = ['temperature', 'frequency_penalty', 'presence_penalty', 'top_p', 'top_k', 'top_a', 'min_p', 'repetition_penalty', 'openai_max_tokens', 'seed', 'reasoning_effort', 'verbosity'];
+
+/** Keeps only the sampling settings of a preset (never its source / model / proxy). */
+function samplingOnly(preset) {
+    const out = {};
+    if (!preset || typeof preset !== 'object') return out;
+    for (const k of SAMPLING_KEYS) if (preset[k] !== undefined) out[k] = preset[k];
+    return out;
+}
+
+/** Whether ST's own streaming setting is on for Chat Completion. */
+export function streamingDefault() {
+    try {
+        return Boolean(globalThis.SillyTavern?.getContext?.()?.chatCompletionSettings?.stream_openai);
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Sends the refinement request.
  * - With a Connection Manager profile: through ConnectionManagerRequestService
- *   (the profile's API, model and preset; truly abortable).
- * - Otherwise: through generateRaw on the current connection, without any chat
- *   context. The message list always ends with a user message.
- * @param {{messages: Array<{role:string,content:string}>, responseLength: number|null, signal: AbortSignal, profileId?: string|null}} p
+ *   (the profile's API, model and preset).
+ * - Chat Completion on the current connection: the payload is built by
+ *   SillyTavern exactly as for a normal chat (same source, model, proxy,
+ *   prompt post-processing and sampling settings), optionally streamed.
+ * - Other APIs: generateRaw.
+ * @param {object} p
+ * @param {Array<{role:string,content:string}>} p.messages
+ * @param {number|null} p.responseLength
+ * @param {AbortSignal} p.signal
+ * @param {string|null} [p.profileId]
+ * @param {boolean} [p.stream]
+ * @param {object|null} [p.presetData]   sampling settings of a named preset (null = current)
+ * @param {(text: string) => void} [p.onProgress]
  */
-export async function callModel({ messages, responseLength, signal, profileId = null }) {
+export async function callModel({ messages, responseLength, signal, profileId = null, stream = false, presetData = null, onProgress }) {
     const ctx = globalThis.SillyTavern?.getContext?.();
     if (!ctx) throw new Error('SillyTavern のコンテキストが取得できません');
     const length = responseLength && responseLength > 0 ? responseLength : null;
+    const wrap = (err) => {
+        if (signal?.aborted || err?.name === 'AbortError') return new GenerationCancelled();
+        if (err instanceof GenerationCancelled) return err;
+        return new Error(describeError(err), { cause: err });
+    };
 
-    let request;
+    // 1) Connection Manager profile
     if (profileId) {
         const svc = ctx.ConnectionManagerRequestService;
         if (!svc?.sendRequest) throw new Error('接続プロファイルを使うには Connection Manager 拡張機能が必要です。');
-        request = svc.sendRequest(profileId, messages, length ?? undefined, { stream: false, signal, extractData: true, includePreset: true })
-            .then((r) => (typeof r === 'string' ? r : r?.content ?? ''))
-            .catch((err) => {
-                if (signal?.aborted) throw new GenerationCancelled();
-                const cause = err?.cause?.message;
-                throw new Error(cause ? `${err.message}: ${cause}` : err.message);
-            });
-    } else {
-        if (typeof ctx.generateRaw !== 'function') throw new Error('SillyTavern の生成APIが見つかりません');
-        if (ctx.onlineStatus === 'no_connection') {
-            throw new Error('AIに接続されていません。SillyTavernでAPI接続を確認してください。');
+        try {
+            const result = await svc.sendRequest(profileId, messages, length ?? undefined, { stream, signal, extractData: true, includePreset: true });
+            return await readStream(result, signal, onProgress);
+        } catch (err) {
+            throw wrap(err);
         }
-        const fn = ctx.generateRaw;
-        const useObject = fn.length < 2;
-        request = useObject
-            ? fn({ prompt: messages, systemPrompt: '', responseLength: length, trimNames: false })
-            // Old SillyTavern: positional signature, string prompt only.
-            : fn(messages.map((m) => m.content).join('\n\n'), null, false, false, '', length);
     }
 
+    if (ctx.onlineStatus === 'no_connection') {
+        throw new Error('AIに接続されていません。SillyTavernでAPI接続を確認してください。');
+    }
+
+    // 2) Chat Completion on the current connection: same payload as a normal chat.
+    const ccs = ctx.ChatCompletionService;
+    if (ctx.mainApi === 'openai' && typeof ccs?.presetToGeneratePayload === 'function' && typeof ccs?.sendRequest === 'function' && typeof ctx.getChatCompletionModel === 'function') {
+        try {
+            const override = { messages, model: ctx.getChatCompletionModel(ctx.chatCompletionSettings), stream };
+            if (length) override.max_tokens = length;
+            const payload = await ccs.presetToGeneratePayload(samplingOnly(presetData), {}, override);
+            const types = ctx.eventTypes ?? ctx.event_types;
+            // Same hook a normal chat request goes through (other extensions may adjust the payload).
+            if (types?.CHAT_COMPLETION_SETTINGS_READY) await ctx.eventSource?.emit?.(types.CHAT_COMPLETION_SETTINGS_READY, payload);
+            if (signal?.aborted) throw new GenerationCancelled();
+            const result = await ccs.sendRequest(payload, true, signal);
+            return await readStream(result, signal, onProgress);
+        } catch (err) {
+            throw wrap(err);
+        }
+    }
+
+    // 3) Anything else: generateRaw.
+    if (typeof ctx.generateRaw !== 'function') throw new Error('SillyTavern の生成APIが見つかりません');
+    const fn = ctx.generateRaw;
+    const request = fn.length < 2
+        ? fn({ prompt: messages, systemPrompt: '', responseLength: length, trimNames: false })
+        // Old SillyTavern: positional signature, string prompt only.
+        : fn(messages.map((m) => m.content).join('\n\n'), null, false, false, '', length);
     let onAbort;
     const aborted = new Promise((_, reject) => {
         onAbort = () => reject(new GenerationCancelled());
@@ -168,10 +239,19 @@ export async function callModel({ messages, responseLength, signal, profileId = 
         const result = await Promise.race([request, aborted]);
         if (signal?.aborted) throw new GenerationCancelled();
         return typeof result === 'string' ? result : String(result ?? '');
+    } catch (err) {
+        throw wrap(err);
     } finally {
         signal?.removeEventListener('abort', onAbort);
         request.catch(() => { });
     }
+}
+
+/** Whether a request on this route can be aborted directly (no ST stop event needed). */
+export function routeIsAbortable(profileId) {
+    if (profileId) return true;
+    const ctx = globalThis.SillyTavern?.getContext?.();
+    return Boolean(ctx?.mainApi === 'openai' && typeof ctx?.ChatCompletionService?.presetToGeneratePayload === 'function' && typeof ctx?.getChatCompletionModel === 'function');
 }
 
 /**

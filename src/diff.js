@@ -424,14 +424,38 @@ export function diffText(oldText, newText, options = {}) {
     newText = newText ?? '';
     if (oldText === newText) return oldText ? [{ op: OP_EQUAL, text: oldText }] : [];
 
-    const timeoutMs = options.timeoutMs ?? 1500;
+    const timeoutMs = options.timeoutMs ?? 1000;
     const deadline = Date.now() + timeoutMs;
 
-    const tokensA = tokenize(oldText);
-    const tokensB = tokenize(newText);
+    const diffs = oldText.length + newText.length > SENTENCE_MODE_THRESHOLD && options.sentenceMode !== false
+        ? sentenceModeDiff(oldText, newText, deadline)
+        : tokenDiff(oldText, newText, deadline);
+    cleanupMerge(diffs);
+    if (options.semantic !== false) {
+        cleanupSemantic(diffs);
+        cleanupSemanticLossless(diffs);
+    }
+    return diffs.map(([op, text]) => ({ op, text }));
+}
+
+/** Above this combined length, texts are first compared sentence by sentence. */
+const SENTENCE_MODE_THRESHOLD = 2000;
+
+const SENTENCE_RE = /[^\n。！？!?．.]*(?:\n+|[。！？!?．.]+[」』）)"”]*|$)|[^]+/gu;
+
+/** Splits text into sentence-ish units (each keeps its terminator). */
+export function splitSentences(text) {
+    if (!text) return [];
+    const out = [];
+    for (const m of text.match(SENTENCE_RE) ?? []) if (m) out.push(m);
+    return out;
+}
+
+/** Diffs two arrays of string units through integer encoding. */
+function unitDiff(unitsA, unitsB, deadline) {
     const dict = new Map();
     const lookup = [];
-    const encode = (tokens) => tokens.map((t) => {
+    const encode = (units) => units.map((t) => {
         let id = dict.get(t);
         if (id === undefined) {
             id = lookup.length;
@@ -440,18 +464,41 @@ export function diffText(oldText, newText, options = {}) {
         }
         return id;
     });
-    const a = encode(tokensA);
-    const b = encode(tokensB);
+    const a = encode(unitsA);
+    const b = encode(unitsB);
+    return diffArrays(a, b, deadline).map(([op, arr]) => [op, arr.map((i) => lookup[i]).join('')]);
+}
 
-    const raw = diffArrays(a, b, deadline);
-    /** @type {Array<[number,string]>} */
-    const diffs = raw.map(([op, arr]) => [op, arr.map((i) => lookup[i]).join('')]);
-    cleanupMerge(diffs);
-    if (options.semantic !== false) {
-        cleanupSemantic(diffs);
-        cleanupSemanticLossless(diffs);
+function tokenDiff(oldText, newText, deadline) {
+    return unitDiff(tokenize(oldText), tokenize(newText), deadline);
+}
+
+/**
+ * Sentence-level diff first, then a token-level diff inside every changed
+ * block. Keeps long scenes fast (cf. diff-match-patch's line mode).
+ */
+function sentenceModeDiff(oldText, newText, deadline) {
+    const coarse = unitDiff(splitSentences(oldText), splitSentences(newText), deadline);
+    const out = [];
+    let del = '';
+    let ins = '';
+    const flush = () => {
+        if (del && ins) out.push(...tokenDiff(del, ins, deadline));
+        else if (del) out.push([OP_DELETE, del]);
+        else if (ins) out.push([OP_INSERT, ins]);
+        del = '';
+        ins = '';
+    };
+    for (const [op, text] of coarse) {
+        if (op === OP_DELETE) del += text;
+        else if (op === OP_INSERT) ins += text;
+        else {
+            flush();
+            out.push([OP_EQUAL, text]);
+        }
     }
-    return diffs.map(([op, text]) => ({ op, text }));
+    flush();
+    return out;
 }
 
 /**

@@ -5,9 +5,9 @@
 
 import { h, icon, button, iconButton, toggleSwitch, segmented, toast, confirmDialog, openDialog, openPopover, closePopover, openMenu, checkControl } from './dom.js';
 import { computeHunks, revertHunk } from '../diff.js';
-import { buildPrompt, callModel, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, pickResponseLength, GenerationCancelled } from '../ai.js';
+import { buildPrompt, callModel, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, GenerationCancelled } from '../ai.js';
 import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
-import { resolvePreset, presetPromptMessages, assembleMessages, describeRoute, listProfiles, CONNECTION_CURRENT } from '../connection.js';
+import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData, describeRoute, listProfiles, CONNECTION_CURRENT, PRESET_CURRENT } from '../connection.js';
 import { formatDate, formatRelative, truncate, debounce } from '../util.js';
 
 const KIND_LABELS = { replace: '置換', insert: '追加', delete: '削除' };
@@ -178,10 +178,12 @@ export class EditorView {
             const baseId = this.resolveBaseId();
             const baseTexts = this.state.diffOn ? await this.session.getTexts(baseId) : null;
             if (token !== this.renderToken) return;
+            const diffs = await this.computeDiffs(baseTexts, viewTexts, token);
+            if (!diffs || token !== this.renderToken) return;
             this.viewTexts = viewTexts;
             this.baseTexts = baseTexts;
             this.baseId = baseId;
-            this.computeDiffs();
+            this.applyDiffs(diffs);
             this.renderTags();
             this.renderToolbar();
             this.renderBanner();
@@ -195,23 +197,57 @@ export class EditorView {
         }
     }
 
-    computeDiffs() {
-        this.diffs.clear();
+    /** Cached diff of one message (computed on demand). */
+    diffOf(a, b) {
+        const key = `${a}\u0000${b}`;
+        let model = this.diffCache.get(key);
+        if (!model) {
+            model = computeHunks(a, b);
+            this.cacheDiff(key, model);
+        }
+        return model;
+    }
+
+    cacheDiff(key, model) {
+        this.diffCache.set(key, model);
+        // Keys hold full message texts: keep the cache small.
+        while (this.diffCache.size > 120) this.diffCache.delete(this.diffCache.keys().next().value);
+    }
+
+    /**
+     * Diffs every message, yielding to the browser between messages so that
+     * long scenes never freeze the page. Returns null when superseded.
+     */
+    async computeDiffs(baseTexts, viewTexts, token) {
+        const diffs = new Map();
+        if (!this.state.diffOn || !baseTexts) return diffs;
+        let slice = performance.now();
+        for (const m of this.scene.messages) {
+            const a = baseTexts[m.id] ?? '';
+            const b = viewTexts[m.id] ?? '';
+            diffs.set(m.id, this.diffOf(a, b));
+            if (performance.now() - slice > 30) {
+                this.setBusy(true);
+                await new Promise((r) => setTimeout(r, 0));
+                if (token !== this.renderToken) return null;
+                slice = performance.now();
+            }
+        }
+        this.setBusy(false);
+        return diffs;
+    }
+
+    setBusy(on) {
+        this.el?.classList.toggle('is-computing', on);
+    }
+
+    applyDiffs(diffs) {
+        this.diffs = diffs;
         this.hunkList = [];
         this.reasonCands = null;
-        if (!this.state.diffOn) return;
         for (const m of this.scene.messages) {
-            const a = this.baseTexts[m.id] ?? '';
-            const b = this.viewTexts[m.id] ?? '';
-            const key = `${a}\u0000${b}`;
-            let model = this.diffCache.get(key);
-            if (!model) {
-                model = computeHunks(a, b);
-                this.diffCache.set(key, model);
-                if (this.diffCache.size > 400) this.diffCache.delete(this.diffCache.keys().next().value);
-            }
-            this.diffs.set(m.id, model);
-            for (const hk of model.hunks) this.hunkList.push({ mid: m.id, idx: hk.index });
+            const model = diffs.get(m.id);
+            if (model) for (const hk of model.hunks) this.hunkList.push({ mid: m.id, idx: hk.index });
         }
         if (this.state.hunkCursor >= this.hunkList.length) this.state.hunkCursor = -1;
     }
@@ -382,10 +418,10 @@ export class EditorView {
                 card.body.replaceChildren(ta);
                 card.textarea = ta;
                 card.mode = 'edit';
-                requestAnimationFrame(() => autoSize(ta));
+                queueAutoSize(ta);
             } else if (card.textarea.value !== text && document.activeElement !== card.textarea) {
                 card.textarea.value = text;
-                requestAnimationFrame(() => autoSize(card.textarea));
+                queueAutoSize(card.textarea);
             }
             card.textarea.readOnly = this.state.running;
             return;
@@ -761,6 +797,7 @@ export class EditorView {
                 h('span.sv-dot', { class: online ? 'is-on' : 'is-off' }),
                 h('span', { title: '拡張機能パネルの SceneVault 設定で変更できます' },
                     online ? describeRoute({ profileId, presetSetting: this.settings.preset }) : '未接続（SillyTavernのAPI接続を確認してください）'),
+                h('button.sv-linkbtn', { type: 'button', onclick: () => this.previewRequest() }, icon('fa-eye'), '送信内容を確認'),
             );
         } catch {
             this.connEl.replaceChildren();
@@ -1002,25 +1039,14 @@ export class EditorView {
 
         const baseTexts = { ...this.session.headTexts };
         const baseVersionId = this.scene.headVersionId;
-        const { taskText } = buildPrompt({
-            scene: this.scene, texts: baseTexts, targetIds, method: st.method, instruction,
-            settings: { systemPrompt: this.settings.systemPrompt, autoGuide: this.settings.autoGuide },
-        });
-        const responseLength = pickResponseLength(Number(this.settings.responseLength) || 0);
-        let messages;
-        let profileId = null;
+        let request;
         try {
-            profileId = this.activeProfileId();
-            const ctx = globalThis.SillyTavern.getContext();
-            const usesChatCompletion = profileId
-                ? (listProfiles().find((p) => p.id === profileId)?.api ?? 'openai') !== 'textgenerationwebui'
-                : ctx.mainApi === 'openai';
-            const preset = usesChatCompletion ? resolvePreset(this.settings.preset, profileId) : null;
-            messages = assembleMessages({ presetMessages: presetPromptMessages(preset?.data), taskText });
+            request = await this.buildRequest({ targetIds, instruction, baseTexts });
         } catch (err) {
             toast('error', err.message, { title: '推敲を開始できません' });
             return;
         }
+        const { messages, profileId, stream, presetData, responseLength } = request;
         this.currentProfileId = profileId;
 
         st.running = true;
@@ -1031,7 +1057,9 @@ export class EditorView {
         const timeEl = h('span.sv-progress__time', null, '0秒');
         this.progressEl.hidden = false;
         this.progressEl.replaceChildren(h('div.sv-spinner'), h('div.sv-progress__text', null, h('b', null, 'AIが推敲しています…'), h('span.sv-muted.sv-small', null, `${targetIds.length}件のメッセージ · `, timeEl)), cancelBtn);
-        const timer = setInterval(() => (timeEl.textContent = `${Math.round((Date.now() - started) / 1000)}秒`), 1000);
+        let received = 0;
+        const tick = () => (timeEl.textContent = `${Math.round((Date.now() - started) / 1000)}秒${received ? ` · 受信 ${received.toLocaleString()}文字` : ''}`);
+        const timer = setInterval(tick, 1000);
         this.resultEl.hidden = true;
         this.renderMessages();
         this.updateRefineControls();
@@ -1039,7 +1067,10 @@ export class EditorView {
 
         let raw = '';
         try {
-            raw = await callModel({ messages, responseLength, signal: this.abort.signal, profileId });
+            raw = await callModel({
+                messages, responseLength, signal: this.abort.signal, profileId, stream, presetData,
+                onProgress: (text) => (received = text.length),
+            });
             if (this.scene.headVersionId !== baseVersionId || this.session.isDirty()) {
                 throw new Error('推敲中に本文が変更されたため、結果を破棄しました。');
             }
@@ -1055,9 +1086,12 @@ export class EditorView {
                 toast('info', 'AIによる変更はありませんでした。本文はそのままです。');
                 return;
             }
-            const perMessage = result.changedIds.map((id) => ({
-                messageId: id, oldText: baseTexts[id], newText: result.texts[id], hunks: computeHunks(baseTexts[id], result.texts[id]).hunks,
-            }));
+            const perMessage = [];
+            for (const id of result.changedIds) {
+                // Computed once here and reused by the diff view (cached).
+                perMessage.push({ messageId: id, oldText: baseTexts[id], newText: result.texts[id], hunks: this.diffOf(baseTexts[id], result.texts[id]).hunks });
+                await new Promise((r) => setTimeout(r, 0));
+            }
             const coverage = reasonCoverage(perMessage, result.changes);
             const version = await this.session.addVersion(result.texts, {
                 type: 'ai',
@@ -1098,10 +1132,57 @@ export class EditorView {
         }
     }
 
+    /**
+     * Builds the request exactly as it will be sent (also used by the preview).
+     */
+    async buildRequest({ targetIds, instruction, baseTexts }) {
+        const st = this.state;
+        const { taskText } = buildPrompt({
+            scene: this.scene, texts: baseTexts, targetIds, method: st.method, instruction,
+            settings: { systemPrompt: this.settings.systemPrompt, autoGuide: this.settings.autoGuide },
+        });
+        const responseLength = pickResponseLength(Number(this.settings.responseLength) || 0);
+        const profileId = this.activeProfileId();
+        const ctx = globalThis.SillyTavern.getContext();
+        const usesChatCompletion = profileId
+            ? (listProfiles().find((p) => p.id === profileId)?.api ?? 'openai') !== 'textgenerationwebui'
+            : ctx.mainApi === 'openai';
+        const preset = usesChatCompletion ? resolvePreset(this.settings.preset, profileId) : null;
+        const markers = preset ? await gatherMarkerData(this.scene, baseTexts) : null;
+        const layout = this.settings.promptLayout || 'standard';
+        const messages = assembleMessages({ preset: presetPromptMessages(preset?.data, markers), taskText, layout });
+        const streamSetting = this.settings.stream || 'auto';
+        const stream = usesChatCompletion && (streamSetting === 'on' || (streamSetting === 'auto' && streamingDefault()));
+        // A named preset (not the live one) contributes its sampling settings too.
+        const presetData = !profileId && this.settings.preset && this.settings.preset !== PRESET_CURRENT ? preset?.data ?? null : null;
+        return { messages, profileId, stream, presetData, responseLength, presetName: preset?.name ?? null };
+    }
+
+    /** Shows the messages that would be sent for the current settings. */
+    async previewRequest() {
+        try {
+            const targetIds = this.targetIds();
+            const baseTexts = { ...this.session.draft };
+            const req = await this.buildRequest({ targetIds, instruction: this.state.instruction.trim(), baseTexts });
+            const total = req.messages.reduce((n, m) => n + m.content.length, 0);
+            const body = h('div.sv-preview-req', null,
+                h('p.sv-muted.sv-small', null,
+                    `${req.messages.length}件のメッセージ · 約${total.toLocaleString()}文字 · ${req.stream ? 'ストリーミング' : '一括受信'}`,
+                    req.presetName ? ` · プリセット「${req.presetName}」` : ' · プリセットなし'),
+                ...req.messages.map((m) => h('details.sv-preview-req__msg', null,
+                    h('summary', null, h('span.sv-badge', null, m.role), ` ${truncate(m.content.replace(/\s+/g, ' '), 80)}`),
+                    h('pre.sv-preview-req__text', null, m.content))),
+            );
+            openDialog({ title: '送信内容の確認', body, width: 'min(860px, 96vw)', actions: [{ label: '閉じる', variant: 'primary', value: null }] });
+        } catch (err) {
+            toast('error', err.message, { title: '送信内容を作成できません' });
+        }
+    }
+
     cancelRefine() {
         if (!this.abort) return;
-        // Profile requests honour the abort signal directly.
-        if (!this.currentProfileId) requestStop();
+        // Profile / Chat Completion requests honour the abort signal directly.
+        if (!routeIsAbortable(this.currentProfileId)) requestStop();
         this.abort.abort();
     }
 
@@ -1141,11 +1222,13 @@ export class EditorView {
         } else if (r.kind === 'nochange') {
             content = [h('div.sv-result__title', null, icon('fa-circle-info'), '変更はありませんでした'), h('div.sv-result__actions', null, showRaw)];
         } else {
+            const said = String(r.raw ?? '').trim();
             content = [
                 h('div.sv-result__title.is-error', null, icon('fa-circle-xmark'), '推敲に失敗しました'),
                 h('p.sv-small', null, r.message),
+                said ? h('div.sv-result__said', null, h('div.sv-muted.sv-small', null, 'AIの応答（先頭）:'), h('pre', null, truncate(said, 400))) : null,
                 h('p.sv-muted.sv-small', null, '本文は変更されていません。'),
-                h('div.sv-result__actions', null, showRaw),
+                h('div.sv-result__actions', null, showRaw, button('送信内容を確認', { size: 'sm', icon: 'fa-eye', onClick: () => this.previewRequest() })),
             ];
         }
         const warn = r.warnings?.length ? h('ul.sv-result__warnings', null, r.warnings.map((w) => h('li', null, w))) : null;
@@ -1194,6 +1277,32 @@ export class EditorView {
 
 function autoSize(ta) {
     if (!ta.isConnected) return;
+    const keep = ta.closest('.sv-editor__main');
+    const top = keep?.scrollTop;
     ta.style.height = 'auto';
     ta.style.height = `${ta.scrollHeight + 2}px`;
+    if (keep && keep.scrollTop !== top) keep.scrollTop = top;
+}
+
+/**
+ * Sizes many textareas with a single layout pass (sizing them one by one
+ * forces a full layout per textarea, which freezes long scenes).
+ */
+const pendingSizes = new Set();
+let sizeFrame = 0;
+function queueAutoSize(ta) {
+    pendingSizes.add(ta);
+    if (sizeFrame) return;
+    sizeFrame = requestAnimationFrame(() => {
+        sizeFrame = 0;
+        const list = [...pendingSizes].filter((t) => t.isConnected);
+        pendingSizes.clear();
+        if (!list.length) return;
+        const main = list[0].closest('.sv-editor__main');
+        const top = main?.scrollTop;
+        for (const t of list) t.style.height = 'auto';
+        const heights = list.map((t) => t.scrollHeight);
+        list.forEach((t, i) => (t.style.height = `${heights[i] + 2}px`));
+        if (main && main.scrollTop !== top) main.scrollTop = top;
+    });
 }

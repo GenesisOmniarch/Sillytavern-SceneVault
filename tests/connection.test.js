@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { presetPromptMessages, assembleMessages } from '../src/connection.js';
+import { presetPromptMessages, assembleMessages, LAYOUT_TASK_LAST } from '../src/connection.js';
 import { buildPrompt, pickResponseLength } from '../src/ai.js';
 
 const preset = {
@@ -29,21 +29,37 @@ const preset = {
     ],
 };
 
-test('preset prompts follow the global order, skip markers/empty/disabled', () => {
-    const msgs = presetPromptMessages(preset);
-    assert.deepEqual(msgs.map((m) => m.content), ['MAIN PROMPT', 'IN CHAT', 'POST HISTORY', 'ASSISTANT PREFILL']);
-    assert.equal(msgs[3].role, 'assistant');
+test('preset prompts follow the global order like a normal chat', () => {
+    const p = presetPromptMessages(preset);
+    assert.deepEqual(p.before.map((m) => m.content), ['MAIN PROMPT']);
+    assert.deepEqual(p.inChat.map((m) => m.content), ['IN CHAT']);
+    assert.deepEqual(p.after.map((m) => m.content), ['POST HISTORY', 'ASSISTANT PREFILL']);
+    assert.equal(p.after[1].role, 'assistant');
 });
 
-test('the task is always the last message and has the user role', () => {
+test('markers are filled from the character, card overrides apply', () => {
+    const markers = {
+        substitute: (s) => s.replace('{{char}}', 'Alice'),
+        fields: { charDescription: 'DESC', scenario: 'SCEN' },
+        cardSystem: 'CARD {{original}}',
+    };
+    const p = presetPromptMessages(preset, markers);
+    assert.deepEqual(p.before.map((m) => m.content), ['CARD MAIN PROMPT', 'DESC']);
+});
+
+test('the task takes the chat history slot; taskLast puts it last', () => {
     const scene = { title: 't', messages: [{ id: 'm1', role: 'user', name: 'a' }] };
     const { taskText } = buildPrompt({ scene, texts: { m1: 'x' }, targetIds: ['m1'], method: 'auto', instruction: '' });
-    const msgs = assembleMessages({ presetMessages: presetPromptMessages(preset), taskText });
-    assert.equal(msgs.at(-1).role, 'user');
-    assert.match(msgs.at(-1).content, /<revised id=/);
-    assert.match(msgs.at(-1).content, /<msg id="1"/);
+    const p = presetPromptMessages(preset);
+    const std = assembleMessages({ preset: p, taskText });
+    assert.deepEqual(std.map((m) => m.role), ['system', 'system', 'user', 'system', 'assistant']);
+    assert.match(std[2].content, /<revised id=/);
+    assert.match(std[2].content, /<msg id="1"/);
+    const last = assembleMessages({ preset: p, taskText, layout: LAYOUT_TASK_LAST });
+    assert.equal(last.at(-1).role, 'user');
+    assert.equal(last.length, 5);
     assert.equal(assembleMessages({ taskText: 'T' }).length, 1);
-    assert.equal(presetPromptMessages(null).length, 0);
+    assert.equal(presetPromptMessages(null).before.length, 0);
 });
 
 test('response length is never capped by SceneVault', () => {
