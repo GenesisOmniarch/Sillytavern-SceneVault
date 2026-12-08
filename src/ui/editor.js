@@ -5,7 +5,7 @@
 
 import { h, icon, button, iconButton, toggleSwitch, segmented, toast, confirmDialog, openDialog, openPopover, closePopover, openMenu, checkControl } from './dom.js';
 import { computeHunks, revertHunk } from '../diff.js';
-import { buildPrompt, callModel, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, pickResponseLength, estimateTokens, GenerationCancelled } from '../ai.js';
+import { buildPrompt, callModel, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, pickResponseLength, GenerationCancelled } from '../ai.js';
 import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
 import { formatDate, formatRelative, truncate, debounce } from '../util.js';
 
@@ -1003,17 +1003,6 @@ export class EditorView {
         });
         const targetText = targetIds.map((id) => baseTexts[id]).join('\n');
         const responseLength = pickResponseLength(Number(this.settings.responseLength) || 0, Number(this.settings.responseCap) || 8192, targetText);
-
-        const ctx = globalThis.SillyTavern.getContext();
-        const promptTokens = estimateTokens(systemPrompt + prompt);
-        if (ctx.maxContext && promptTokens + responseLength > ctx.maxContext) {
-            const ok = await confirmDialog({
-                title: 'コンテキスト長の確認',
-                message: `推定 ${promptTokens.toLocaleString()} トークンのプロンプトと最大 ${responseLength.toLocaleString()} トークンの応答が、現在のコンテキスト上限（${ctx.maxContext.toLocaleString()}）を超える可能性があります。部分修正で対象を絞ると改善します。続行しますか？`,
-                confirmLabel: '続行',
-            });
-            if (!ok) return;
-        }
 
         st.running = true;
         this.abort = new AbortController();
