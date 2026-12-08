@@ -1122,8 +1122,14 @@ export class EditorView {
                 toast('info', '推敲を中断しました。本文は変更されていません。');
             } else {
                 console.error('[SceneVault] refine failed', err, raw);
-                this.showResult({ kind: 'error', message: err.message, raw: err.raw ?? raw });
-                toast('error', `${err.message} 本文は変更されていません。`, { title: '推敲に失敗しました' });
+                let message = err.message;
+                const seconds = (Date.now() - started) / 1000;
+                // A non-streamed request failing after ~100 s is almost always a proxy timeout.
+                if (!stream && seconds >= 90 && !(err instanceof GenerationCancelled)) {
+                    message += `\n\n約${Math.round(seconds)}秒後に失敗しています。ストリーミングなしの長い応答が、途中の中継サーバー（Cloudflare など）の約100秒の制限でタイムアウトした可能性が高いです。SceneVault の設定で「ストリーミング」を「オン」にして再実行してください。`;
+                }
+                this.showResult({ kind: 'error', message, raw: err.raw ?? raw });
+                toast('error', `${message} 本文は変更されていません。`, { title: '推敲に失敗しました' });
             }
         } finally {
             clearInterval(timer);

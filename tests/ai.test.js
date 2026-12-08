@@ -96,3 +96,10 @@ test('a heading echoed by the AI is not kept in the revised text', async () => {
     const p = parseResponse('<revised id="2">\n[#2 Alice]\n本文です。\n</revised>');
     assert.equal(p.revised.get(2), '本文です。');
 });
+
+test('empty upstream errors and Cloudflare timeouts are explained', async () => {
+    const { describeError } = await import('../src/ai.js');
+    assert.match(describeError(new Error('<none>')), /内容がありませんでした/);
+    assert.match(describeError(new Error('Got response status 524')), /HTTP 524 — .*ストリーミング/);
+    assert.match(describeError(new Error('<html>… A timeout occurred … Error code 524')), /タイムアウト/);
+});

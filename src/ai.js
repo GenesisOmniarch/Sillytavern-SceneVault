@@ -240,6 +240,8 @@ const HTTP_HINTS = {
     502: '接続先に届きませんでした／接続が切れました',
     503: '接続先が利用できません（混雑・メンテナンス中）',
     504: '接続先がタイムアウトしました',
+    522: '接続先に接続できませんでした（Cloudflare 522）',
+    524: '接続先が約100秒以内に応答せずタイムアウトしました（Cloudflare 524）。長い推敲ではストリーミングをオンにしてください',
 };
 const STATUS_TEXT = { 'Bad Request': 400, Unauthorized: 401, Forbidden: 403, 'Not Found': 404, 'Request Timeout': 408, 'Payload Too Large': 413, 'Too Many Requests': 429, 'Internal Server Error': 500, 'Bad Gateway': 502, 'Service Unavailable': 503, 'Gateway Timeout': 504 };
 
@@ -250,6 +252,11 @@ export function describeError(err) {
         if (m && !parts.includes(m) && m !== 'API request failed') parts.push(m);
     }
     let text = parts.join(': ') || 'AIへのリクエストに失敗しました';
+    if (/^(<none>|unknown|Unknown error occurred|Response not OK)$/i.test(text.trim()) || /A timeout occurred|Error code 524/i.test(text)) {
+        return /524|timeout/i.test(text)
+            ? `接続先がタイムアウトしました（Cloudflare 524 など）。（${text.slice(0, 60)}）`
+            : `接続先がエラーを返しましたが、内容がありませんでした（${text}）。接続先からの詳しいエラー内容は SillyTavern のサーバー画面（ターミナル）に表示されています。`;
+    }
     const status = Number((text.match(/status (\d{3})/) || [])[1]) || STATUS_TEXT[text.trim()];
     if (status) {
         text = `HTTP ${status}${HTTP_HINTS[status] ? ` — ${HTTP_HINTS[status]}` : ''}（${text}）。接続先からの詳しいエラー内容は SillyTavern のサーバー画面（ターミナル）に表示されています。`;

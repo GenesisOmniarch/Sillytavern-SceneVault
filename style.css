@@ -2665,3 +2665,5 @@ body.sv-selecting #chat {
     border: 1px solid var(--sv-border);
     color: var(--sv-text);
 }
+
+.sv-result p.sv-small { white-space: pre-wrap; }
