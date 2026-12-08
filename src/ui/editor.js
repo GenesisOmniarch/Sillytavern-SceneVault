@@ -7,6 +7,7 @@ import { h, icon, button, iconButton, toggleSwitch, segmented, toast, confirmDia
 import { computeHunks, revertHunk } from '../diff.js';
 import { buildPrompt, callModel, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, pickResponseLength, GenerationCancelled } from '../ai.js';
 import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
+import { resolvePreset, presetPromptMessages, assembleMessages, describeRoute, listProfiles, CONNECTION_CURRENT } from '../connection.js';
 import { formatDate, formatRelative, truncate, debounce } from '../util.js';
 
 const KIND_LABELS = { replace: '置換', insert: '追加', delete: '削除' };
@@ -749,13 +750,17 @@ export class EditorView {
     renderConnection() {
         try {
             const ctx = globalThis.SillyTavern.getContext();
-            let model = '';
-            if (ctx.mainApi === 'openai') model = ctx.getChatCompletionModel?.() ?? ctx.chatCompletionSettings?.chat_completion_source ?? '';
-            else if (ctx.mainApi === 'textgenerationwebui') model = ctx.textCompletionSettings?.type ?? '';
-            const online = ctx.onlineStatus && ctx.onlineStatus !== 'no_connection';
+            let profileId = null;
+            try {
+                profileId = this.activeProfileId();
+            } catch {
+                profileId = null;
+            }
+            const online = Boolean(profileId) || (ctx.onlineStatus && ctx.onlineStatus !== 'no_connection');
             this.connEl.replaceChildren(
                 h('span.sv-dot', { class: online ? 'is-on' : 'is-off' }),
-                h('span', null, online ? `接続: ${ctx.mainApi}${model ? ` / ${model}` : ''}` : '未接続（SillyTavernのAPI接続を確認してください）'),
+                h('span', { title: '拡張機能パネルの SceneVault 設定で変更できます' },
+                    online ? describeRoute({ profileId, presetSetting: this.settings.preset }) : '未接続（SillyTavernのAPI接続を確認してください）'),
             );
         } catch {
             this.connEl.replaceChildren();
@@ -997,12 +1002,26 @@ export class EditorView {
 
         const baseTexts = { ...this.session.headTexts };
         const baseVersionId = this.scene.headVersionId;
-        const { systemPrompt, prompt } = buildPrompt({
+        const { taskText } = buildPrompt({
             scene: this.scene, texts: baseTexts, targetIds, method: st.method, instruction,
             settings: { systemPrompt: this.settings.systemPrompt, autoGuide: this.settings.autoGuide },
         });
-        const targetText = targetIds.map((id) => baseTexts[id]).join('\n');
-        const responseLength = pickResponseLength(Number(this.settings.responseLength) || 0, Number(this.settings.responseCap) || 8192, targetText);
+        const responseLength = pickResponseLength(Number(this.settings.responseLength) || 0);
+        let messages;
+        let profileId = null;
+        try {
+            profileId = this.activeProfileId();
+            const ctx = globalThis.SillyTavern.getContext();
+            const usesChatCompletion = profileId
+                ? (listProfiles().find((p) => p.id === profileId)?.api ?? 'openai') !== 'textgenerationwebui'
+                : ctx.mainApi === 'openai';
+            const preset = usesChatCompletion ? resolvePreset(this.settings.preset, profileId) : null;
+            messages = assembleMessages({ presetMessages: presetPromptMessages(preset?.data), taskText });
+        } catch (err) {
+            toast('error', err.message, { title: '推敲を開始できません' });
+            return;
+        }
+        this.currentProfileId = profileId;
 
         st.running = true;
         this.abort = new AbortController();
@@ -1020,7 +1039,7 @@ export class EditorView {
 
         let raw = '';
         try {
-            raw = await callModel({ systemPrompt, prompt, responseLength, signal: this.abort.signal });
+            raw = await callModel({ messages, responseLength, signal: this.abort.signal, profileId });
             if (this.scene.headVersionId !== baseVersionId || this.session.isDirty()) {
                 throw new Error('推敲中に本文が変更されたため、結果を破棄しました。');
             }
@@ -1081,8 +1100,19 @@ export class EditorView {
 
     cancelRefine() {
         if (!this.abort) return;
-        requestStop();
+        // Profile requests honour the abort signal directly.
+        if (!this.currentProfileId) requestStop();
         this.abort.abort();
+    }
+
+    /** Selected Connection Manager profile id, or null for the current connection. */
+    activeProfileId() {
+        const id = this.settings.connectionProfile;
+        if (!id || id === CONNECTION_CURRENT) return null;
+        if (!listProfiles().some((p) => p.id === id)) {
+            throw new Error('SceneVault の設定で選択した接続プロファイルが見つかりません。設定を確認してください。');
+        }
+        return id;
     }
 
     rememberInstruction(text) {

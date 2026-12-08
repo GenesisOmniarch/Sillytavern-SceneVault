@@ -13,12 +13,16 @@ import { SceneVaultApp } from './src/ui/app.js';
 import { ChatSelection } from './src/ui/selection.js';
 import { h, icon, toast, openDialog, tagInput, applyThemeClass } from './src/ui/dom.js';
 import { formatDate, parseTags, truncate } from './src/util.js';
+import { listProfiles, listPresetNames, PRESET_CURRENT, PRESET_NONE, CONNECTION_CURRENT } from './src/connection.js';
+
+const VERSION = '1.1.0';
 
 const DEFAULT_SETTINGS = Object.freeze({
     storage: 'server',
     theme: 'auto',
     responseLength: 0,
-    responseCap: 8192,
+    connectionProfile: '__current__',
+    preset: '__current__',
     systemPrompt: '',
     autoGuide: '',
     diffDefault: true,
@@ -298,11 +302,32 @@ function addSettingsPanel() {
         s.responseLength = Math.max(0, parseInt(lenInput.value, 10) || 0);
         saveSettings();
     });
-    const capInput = h('input.text_pole', { type: 'number', min: 512, step: 512, value: s.responseCap });
-    capInput.addEventListener('change', () => {
-        s.responseCap = Math.max(512, parseInt(capInput.value, 10) || 8192);
+    // Connection profile + preset (lists are refreshed whenever opened).
+    const profileSel = h('select.text_pole');
+    const presetSel = h('select.text_pole');
+    const fillSelect = (sel, options, value) => {
+        sel.replaceChildren(...options.map(([v, label]) => h('option', { value: v }, label)));
+        if (!options.some(([v]) => v === value)) sel.appendChild(h('option', { value }, `（見つかりません: ${value}）`));
+        sel.value = value;
+    };
+    const refreshLists = () => {
+        fillSelect(profileSel, [[CONNECTION_CURRENT, '現在の接続（SillyTavern で選択中のAPI）'], ...listProfiles().map((p) => [p.id, `プロファイル: ${p.name}`])], s.connectionProfile);
+        fillSelect(presetSel, [
+            [PRESET_CURRENT, '現在のプリセット'],
+            [PRESET_NONE, '使用しない'],
+            ...listPresetNames().map((n) => [n, n]),
+        ], s.preset);
+    };
+    for (const sel of [profileSel, presetSel]) sel.addEventListener('focus', refreshLists);
+    profileSel.addEventListener('change', () => {
+        s.connectionProfile = profileSel.value;
         saveSettings();
     });
+    presetSel.addEventListener('change', () => {
+        s.preset = presetSel.value;
+        saveSettings();
+    });
+    setTimeout(refreshLists, 1500);
 
     const promptArea = h('textarea.text_pole.textarea_compact', { rows: 6, placeholder: DEFAULT_SYSTEM_PROMPT });
     promptArea.value = s.systemPrompt;
@@ -336,7 +361,7 @@ function addSettingsPanel() {
     const panel = h('div#sv-settings.sv-st', null,
         h('div.inline-drawer', null,
             h('div.inline-drawer-toggle.inline-drawer-header', null,
-                h('b', null, 'SceneVault'),
+                h('b', null, `SceneVault v${VERSION}`),
                 h('div.inline-drawer-icon.fa-solid.fa-circle-chevron-down.down')),
             h('div.inline-drawer-content', null,
                 h('div.sv-st-buttons', null, openBtn, selectBtn),
@@ -345,9 +370,10 @@ function addSettingsPanel() {
                 field('保存先', storageSel, 'サーバー保存では data/<ユーザー>/user/files に JSON として保存され、再起動後や別のブラウザからも利用できます。'),
                 field('配色', themeSel),
                 h('hr.sysHR'),
-                field('応答トークン数（0 = 自動）', lenInput, '推敲結果の最大長です。0 の場合は対象の文章量から自動で決めます。'),
-                field('自動時の上限トークン', capInput, '使用中のモデルの最大出力トークンを超えないように設定してください。'),
-                field('推敲のシステムプロンプト（空欄 = 既定）', promptArea, '出力形式の指定は自動で付加されます。'),
+                field('推敲に使う接続', profileSel, '接続プロファイル（Connection Manager）を選ぶと、そのAPI・モデル・プリセットで推敲します。'),
+                field('推敲に使うプリセット', presetSel, 'Chat Completion プリセットの有効なプロンプト（メイン・脱獄など）を先頭に送ります。「現在のプリセット」はプロファイル選択時、そのプロファイルのプリセットになります。推敲の依頼は必ず最後のユーザーメッセージとして送られます。'),
+                field('応答トークン数（0 = プリセット／SillyTavern の設定に従う）', lenInput, 'SceneVault 側では上限を設けません。0 以外を入れたときだけその値を使います。'),
+                field('推敲の方針（空欄 = 既定）', promptArea, '最後のユーザーメッセージ内に含めて送ります。出力形式の指定は自動で付加されます。'),
                 field('「自動改善」の方針（空欄 = 既定）', guideArea),
                 resetBtn,
             )),

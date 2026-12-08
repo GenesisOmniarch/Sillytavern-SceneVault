@@ -90,7 +90,11 @@ export function buildPrompt({ scene, texts, targetIds, method, instruction, sett
     lines.push('');
     lines.push('指定の出力形式で回答してください。');
 
-    return { systemPrompt, prompt: lines.join('\n') };
+    const prompt = lines.join('\n');
+    // Everything SceneVault needs goes into one final user message, so it works
+    // with presets and with backends that require the last turn to be a user.
+    const taskText = `${systemPrompt}\n\n---\n\n${prompt}`;
+    return { systemPrompt, prompt, taskText };
 }
 
 /** Rough token estimate good enough for warnings (CJK ≈ 1 token / char). */
@@ -101,15 +105,13 @@ export function estimateTokens(text) {
 }
 
 /**
- * Picks the response length for a request.
- * @param {number} setting   0 = automatic
- * @param {number} cap
- * @param {string} targetText
+ * Response length for a request: a positive setting is used as-is; 0 means
+ * "follow SillyTavern / the preset" (no limit imposed by SceneVault).
+ * @param {number} setting
+ * @returns {number|null}
  */
-export function pickResponseLength(setting, cap, targetText) {
-    if (setting > 0) return setting;
-    const est = estimateTokens(targetText);
-    return Math.min(cap || 8192, Math.max(1024, Math.ceil(est * 1.6) + 800));
+export function pickResponseLength(setting) {
+    return setting > 0 ? setting : null;
 }
 
 export class GenerationCancelled extends Error {
@@ -120,24 +122,41 @@ export class GenerationCancelled extends Error {
 }
 
 /**
- * Calls SillyTavern's current AI connection (main API) without any chat
- * context, supporting both the old positional and the new object signature.
- * @param {{systemPrompt: string, prompt: string, responseLength: number|null, signal: AbortSignal}} p
+ * Sends the refinement request.
+ * - With a Connection Manager profile: through ConnectionManagerRequestService
+ *   (the profile's API, model and preset; truly abortable).
+ * - Otherwise: through generateRaw on the current connection, without any chat
+ *   context. The message list always ends with a user message.
+ * @param {{messages: Array<{role:string,content:string}>, responseLength: number|null, signal: AbortSignal, profileId?: string|null}} p
  */
-export async function callModel({ systemPrompt, prompt, responseLength, signal }) {
+export async function callModel({ messages, responseLength, signal, profileId = null }) {
     const ctx = globalThis.SillyTavern?.getContext?.();
-    if (!ctx || typeof ctx.generateRaw !== 'function') {
-        throw new Error('SillyTavern の生成APIが見つかりません');
-    }
-    if (ctx.onlineStatus === 'no_connection') {
-        throw new Error('AIに接続されていません。SillyTavernでAPI接続を確認してください。');
-    }
-    const fn = ctx.generateRaw;
+    if (!ctx) throw new Error('SillyTavern のコンテキストが取得できません');
     const length = responseLength && responseLength > 0 ? responseLength : null;
-    const useObject = fn.length < 2;
-    const request = useObject
-        ? fn({ prompt, systemPrompt, responseLength: length, trimNames: false })
-        : fn(prompt, null, false, false, systemPrompt, length);
+
+    let request;
+    if (profileId) {
+        const svc = ctx.ConnectionManagerRequestService;
+        if (!svc?.sendRequest) throw new Error('接続プロファイルを使うには Connection Manager 拡張機能が必要です。');
+        request = svc.sendRequest(profileId, messages, length ?? undefined, { stream: false, signal, extractData: true, includePreset: true })
+            .then((r) => (typeof r === 'string' ? r : r?.content ?? ''))
+            .catch((err) => {
+                if (signal?.aborted) throw new GenerationCancelled();
+                const cause = err?.cause?.message;
+                throw new Error(cause ? `${err.message}: ${cause}` : err.message);
+            });
+    } else {
+        if (typeof ctx.generateRaw !== 'function') throw new Error('SillyTavern の生成APIが見つかりません');
+        if (ctx.onlineStatus === 'no_connection') {
+            throw new Error('AIに接続されていません。SillyTavernでAPI接続を確認してください。');
+        }
+        const fn = ctx.generateRaw;
+        const useObject = fn.length < 2;
+        request = useObject
+            ? fn({ prompt: messages, systemPrompt: '', responseLength: length, trimNames: false })
+            // Old SillyTavern: positional signature, string prompt only.
+            : fn(messages.map((m) => m.content).join('\n\n'), null, false, false, '', length);
+    }
 
     let onAbort;
     const aborted = new Promise((_, reject) => {
