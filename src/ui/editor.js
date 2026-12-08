@@ -5,7 +5,7 @@
 
 import { h, icon, button, iconButton, toggleSwitch, segmented, toast, confirmDialog, openDialog, openPopover, closePopover, openMenu, checkControl } from './dom.js';
 import { computeHunks, revertHunk } from '../diff.js';
-import { buildPrompt, callModel, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, GenerationCancelled } from '../ai.js';
+import { buildPrompt, splitBatches, callModel, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, GenerationCancelled } from '../ai.js';
 import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
 import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData, describeRoute, listProfiles, CONNECTION_CURRENT, PRESET_CURRENT } from '../connection.js';
 import { formatDate, formatRelative, truncate, debounce } from '../util.js';
@@ -1040,14 +1040,17 @@ export class EditorView {
 
         const baseTexts = { ...this.session.headTexts };
         const baseVersionId = this.scene.headVersionId;
+        // Long scenes are refined in several requests of about a normal chat reply each,
+        // so that slow models / proxies (e.g. Cloudflare's 100 s limit) do not time out.
+        const batches = splitBatches(targetIds, baseTexts, this.batchBudget());
         let request;
         try {
-            request = await this.buildRequest({ targetIds, instruction, baseTexts });
+            request = await this.buildRequest({ targetIds: batches[0], instruction, baseTexts });
         } catch (err) {
             toast('error', err.message, { title: '推敲を開始できません' });
             return;
         }
-        const { messages, profileId, stream, presetData, responseLength, promptTexts } = request;
+        const { profileId, stream } = request;
         this.lastRequest = request;
         this.currentProfileId = profileId;
 
@@ -1057,9 +1060,11 @@ export class EditorView {
         this.el.classList.add('is-running');
         const cancelBtn = button('中断', { icon: 'fa-stop', size: 'sm', variant: 'danger', onClick: () => this.cancelRefine() });
         const timeEl = h('span.sv-progress__time', null, '0秒');
+        const batchEl = h('span');
         this.progressEl.hidden = false;
-        this.progressEl.replaceChildren(h('div.sv-spinner'), h('div.sv-progress__text', null, h('b', null, 'AIが推敲しています…'), h('span.sv-muted.sv-small', null, `${targetIds.length}件のメッセージ · `, timeEl)), cancelBtn);
+        this.progressEl.replaceChildren(h('div.sv-spinner'), h('div.sv-progress__text', null, h('b', null, 'AIが推敲しています…'), h('span.sv-muted.sv-small', null, `${targetIds.length}件のメッセージ · `, batchEl, timeEl)), cancelBtn);
         let received = 0;
+        let batchStarted = started;
         const tick = () => (timeEl.textContent = `${Math.round((Date.now() - started) / 1000)}秒${received ? ` · 受信 ${received.toLocaleString()}文字` : ''}`);
         const timer = setInterval(tick, 1000);
         this.resultEl.hidden = true;
@@ -1068,42 +1073,79 @@ export class EditorView {
         this.renderBanner();
 
         let raw = '';
+        const raws = [];
+        let working = { ...baseTexts };
+        const changes = [];
+        const warnings = [];
+        const doneIds = [];
+        let failure = null;
         try {
-            raw = await callModel({
-                messages, responseLength, signal: this.abort.signal, profileId, stream, presetData,
-                notifyExtensions: Boolean(this.settings.notifyExtensions),
-                onProgress: (text) => (received = text.length),
-            });
-            if (this.scene.headVersionId !== baseVersionId || this.session.isDirty()) {
-                throw new Error('推敲中に本文が変更されたため、結果を破棄しました。');
+            for (let b = 0; b < batches.length; b++) {
+                const ids = batches[b];
+                batchEl.textContent = batches.length > 1 ? `${b + 1}/${batches.length}回目 · ` : '';
+                received = 0;
+                batchStarted = Date.now();
+                tick();
+                let result;
+                try {
+                    const req = b === 0 ? request : await this.buildRequest({ targetIds: ids, instruction, baseTexts: working });
+                    this.lastRequest = req;
+                    raw = '';
+                    raw = await callModel({
+                        messages: req.messages, responseLength: req.responseLength, signal: this.abort.signal, profileId: req.profileId,
+                        stream: req.stream, presetData: req.presetData,
+                        notifyExtensions: Boolean(this.settings.notifyExtensions),
+                        onProgress: (text) => (received = text.length),
+                    });
+                    if (this.scene.headVersionId !== baseVersionId || this.session.isDirty()) {
+                        throw new Error('推敲中に本文が変更されたため、結果を破棄しました。');
+                    }
+                    const parsed = parseResponse(raw);
+                    if (!parsed.revised.size) {
+                        const err = new Error('AIの応答を解釈できませんでした（指定の形式で出力されませんでした）。');
+                        err.raw = raw;
+                        throw err;
+                    }
+                    result = applyResult({ scene: this.scene, baseTexts: working, promptTexts: req.promptTexts, targetIds: ids, parsed });
+                } catch (err) {
+                    // Keep what earlier requests produced; the first failure stops the run.
+                    if (b === 0 || err instanceof GenerationCancelled || /推敲中に本文が変更/.test(err.message)) throw err;
+                    failure = { err, raw, batch: b };
+                    break;
+                }
+                raws.push(batches.length > 1 ? `===== ${b + 1}/${batches.length}回目 =====\n${raw}` : raw);
+                working = result.texts;
+                changes.push(...result.changes);
+                warnings.push(...result.warnings);
+                doneIds.push(...ids);
             }
-            const parsed = parseResponse(raw);
-            if (!parsed.revised.size) {
-                const err = new Error('AIの応答を解釈できませんでした（指定の形式で出力されませんでした）。');
-                err.raw = raw;
-                throw err;
+            raw = raws.join('\n\n');
+            if (failure) {
+                const left = targetIds.filter((id) => !doneIds.includes(id)).map((id) => `#${this.session.ids.indexOf(id) + 1}`);
+                warnings.unshift(`${failure.batch + 1}回目の送信に失敗したため、メッセージ ${left.join(', ')} は推敲されていません（${failure.err.message}）。それまでの結果は反映しました。残りは部分修正で再実行できます。`);
             }
-            const result = applyResult({ scene: this.scene, baseTexts, promptTexts, targetIds, parsed });
-            if (!result.changedIds.length) {
-                this.showResult({ kind: 'nochange', warnings: result.warnings, raw });
+            const changedIds = this.session.ids.filter((id) => working[id] !== baseTexts[id]);
+            if (!changedIds.length) {
+                if (failure) throw Object.assign(new Error(failure.err.message), { raw: failure.raw });
+                this.showResult({ kind: 'nochange', warnings, raw });
                 toast('info', 'AIによる変更はありませんでした。本文はそのままです。');
                 return;
             }
             const perMessage = [];
-            for (const id of result.changedIds) {
+            for (const id of changedIds) {
                 // Computed once here and reused by the diff view (cached).
-                perMessage.push({ messageId: id, oldText: baseTexts[id], newText: result.texts[id], hunks: this.diffOf(baseTexts[id], result.texts[id]).hunks });
+                perMessage.push({ messageId: id, oldText: baseTexts[id], newText: working[id], hunks: this.diffOf(baseTexts[id], working[id]).hunks });
                 await new Promise((r) => setTimeout(r, 0));
             }
-            const coverage = reasonCoverage(perMessage, result.changes);
-            const version = await this.session.addVersion(result.texts, {
+            const coverage = reasonCoverage(perMessage, changes);
+            const version = await this.session.addVersion(working, {
                 type: 'ai',
                 method: st.method,
                 instruction: st.method === 'instruction' ? instruction : '',
-                target: { mode: targetIds.length === this.session.ids.length ? 'all' : 'partial', messageIds: [...targetIds] },
-                changes: result.changes,
-                warnings: result.warnings,
-                stats: { changedMessages: result.changedIds.length, hunks: coverage.total, reasonsMatched: coverage.matched },
+                target: { mode: doneIds.length === this.session.ids.length ? 'all' : 'partial', messageIds: [...doneIds] },
+                changes,
+                warnings,
+                stats: { changedMessages: changedIds.length, hunks: coverage.total, reasonsMatched: coverage.matched, requests: raws.length },
                 durationMs: Date.now() - started,
             });
             if (st.method === 'instruction') this.rememberInstruction(instruction);
@@ -1111,22 +1153,23 @@ export class EditorView {
             st.baseRef = 'prev';
             st.diffOn = true;
             st.hunkCursor = -1;
-            this.showResult({ kind: 'ok', version, coverage, warnings: result.warnings, changedIds: result.changedIds, raw });
+            this.showResult({ kind: 'ok', version, coverage, warnings, changedIds, raw });
             const missing = coverage.total - coverage.matched;
-            toast('success', `${versionLabel(version)} を作成しました：${result.changedIds.length}件のメッセージ・${coverage.total}箇所を変更。`);
-            if (!result.changes.length) toast('warning', 'AIから変更理由を取得できませんでした。差分は表示されますが、理由は「取得できませんでした」と表示されます。');
+            toast(failure ? 'warning' : 'success', `${versionLabel(version)} を作成しました：${changedIds.length}件のメッセージ・${coverage.total}箇所を変更${raws.length > 1 ? `（${raws.length}回に分けて送信）` : ''}。`);
+            if (!changes.length) toast('warning', 'AIから変更理由を取得できませんでした。差分は表示されますが、理由は「取得できませんでした」と表示されます。');
             else if (missing > 0) toast('warning', `${missing}箇所の変更について、変更理由を取得できませんでした。`);
-            if (result.warnings.length) toast('warning', result.warnings.slice(0, 3).join('\n') + (result.warnings.length > 3 ? `\n…ほか${result.warnings.length - 3}件` : ''));
+            if (warnings.length) toast('warning', warnings.slice(0, 3).join('\n') + (warnings.length > 3 ? `\n…ほか${warnings.length - 3}件` : ''));
         } catch (err) {
             if (err instanceof GenerationCancelled) {
                 toast('info', '推敲を中断しました。本文は変更されていません。');
             } else {
                 console.error('[SceneVault] refine failed', err, raw);
                 let message = err.message;
-                const seconds = (Date.now() - started) / 1000;
-                // A non-streamed request failing after ~100 s is almost always a proxy timeout.
-                if (!stream && seconds >= 90 && !(err instanceof GenerationCancelled)) {
-                    message += `\n\n約${Math.round(seconds)}秒後に失敗しています。ストリーミングなしの長い応答が、途中の中継サーバー（Cloudflare など）の約100秒の制限でタイムアウトした可能性が高いです。SceneVault の設定で「ストリーミング」を「オン」にして再実行してください。`;
+                const seconds = (Date.now() - batchStarted) / 1000;
+                if (/\b524\b|timed? ?out|タイムアウト/i.test(message) || seconds >= 90) {
+                    message += stream
+                        ? `\n\n約${Math.round(seconds)}秒後に失敗しています。AIが書き始めるまでに時間がかかりすぎ、途中の中継サーバー（Cloudflare など）の約100秒の制限に掛かった可能性が高いです。SceneVault の設定「一度に推敲する量」を小さくする（現在 ${this.batchBudget() || '分割なし'}）か、部分修正で対象を減らしてください。`
+                        : `\n\n約${Math.round(seconds)}秒後に失敗しています。ストリーミングなしの長い応答が、途中の中継サーバー（Cloudflare など）の約100秒の制限でタイムアウトした可能性が高いです。SceneVault の設定で「ストリーミング」をオンにし、「一度に推敲する量」を小さくしてください。`;
                 }
                 this.showResult({ kind: 'error', message, raw: err.raw ?? raw });
                 toast('error', `${message} 本文は変更されていません。`, { title: '推敲に失敗しました' });
@@ -1139,6 +1182,12 @@ export class EditorView {
             this.progressEl.hidden = true;
             await this.render();
         }
+    }
+
+    /** Characters of target text per request (0 = no splitting). */
+    batchBudget() {
+        const v = Number(this.settings.batchChars);
+        return Number.isFinite(v) && v >= 0 ? v : 4000;
     }
 
     /**
@@ -1177,10 +1226,12 @@ export class EditorView {
         try {
             const targetIds = this.targetIds();
             const baseTexts = { ...this.session.draft };
-            const req = await this.buildRequest({ targetIds, instruction: this.state.instruction.trim(), baseTexts });
+            const batches = splitBatches(targetIds, baseTexts, this.batchBudget());
+            const req = await this.buildRequest({ targetIds: batches[0] ?? targetIds, instruction: this.state.instruction.trim(), baseTexts });
             const total = req.messages.reduce((n, m) => n + m.content.length, 0);
             const body = h('div.sv-preview-req', null,
                 h('p.sv-muted.sv-small', null,
+                    batches.length > 1 ? `${batches.length}回に分けて送信します（以下は1回目） · ` : '',
                     `${req.messages.length}件のメッセージ · 約${total.toLocaleString()}文字 · ${req.stream ? 'ストリーミング' : '一括受信'}`,
                     ` · 正規表現 ${this.settings.applyRegex === false ? 'オフ' : `適用（${req.regexChanged}件のメッセージに作用）`}`,
                     req.presetName ? ` · プリセット「${req.presetName}」` : ' · プリセットなし'),
@@ -1270,7 +1321,7 @@ export class EditorView {
             `API: ${ctx.mainApi ?? '?'} / source: ${cc.chat_completion_source ?? '?'} / model: ${(() => { try { return ctx.getChatCompletionModel?.(cc) ?? '?'; } catch { return '?'; } })()}`,
             `reverse proxy: ${cc.reverse_proxy ? 'yes' : 'no'} / post-processing: ${cc.custom_prompt_post_processing || 'none'}`,
             `profile: ${req.profileId ? 'yes' : 'no'} / preset: ${req.presetName ?? 'none'} / layout: ${this.settings.promptLayout || 'standard'}`,
-            `scene format: ${this.settings.sceneFormat || 'history'} / regex: ${this.settings.applyRegex === false ? 'off' : `on (${req.regexChanged ?? 0} msgs changed)`} / stream: ${req.stream ? 'on' : 'off'} / response length: ${req.responseLength ?? 'preset'} / notify extensions: ${this.settings.notifyExtensions ? 'on' : 'off'}`,
+            `batch: ${this.batchBudget() || 'none'} chars / scene format: ${this.settings.sceneFormat || 'history'} / regex: ${this.settings.applyRegex === false ? 'off' : `on (${req.regexChanged ?? 0} msgs changed)`} / stream: ${req.stream ? 'on' : 'off'} / response length: ${req.responseLength ?? 'preset'} / notify extensions: ${this.settings.notifyExtensions ? 'on' : 'off'}`,
             `messages: ${(req.messages ?? []).map((m) => `${m.role}(${m.content.length})`).join(' → ')}`,
             `error: ${r.message}`,
             `AI response head: ${truncate(String(r.raw ?? '').replace(/\s+/g, ' '), 300) || '(none)'}`,

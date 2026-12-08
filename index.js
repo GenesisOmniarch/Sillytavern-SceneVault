@@ -15,7 +15,7 @@ import { h, icon, toast, openDialog, tagInput, applyThemeClass } from './src/ui/
 import { formatDate, parseTags, truncate } from './src/util.js';
 import { listProfiles, listPresetNames, PRESET_CURRENT, PRESET_NONE, CONNECTION_CURRENT } from './src/connection.js';
 
-const VERSION = '1.5.0';
+const VERSION = '1.6.0';
 
 const DEFAULT_SETTINGS = Object.freeze({
     storage: 'server',
@@ -28,6 +28,7 @@ const DEFAULT_SETTINGS = Object.freeze({
     notifyExtensions: false,
     applyRegex: true,
     sceneFormat: 'history',
+    batchChars: 4000,
     systemPrompt: '',
     autoGuide: '',
     diffDefault: true,
@@ -308,6 +309,12 @@ function addSettingsPanel() {
         refreshTheme();
     });
 
+    const batchInput = h('input.text_pole', { type: 'number', min: 0, step: 500, value: s.batchChars });
+    batchInput.addEventListener('change', () => {
+        s.batchChars = Math.max(0, parseInt(batchInput.value, 10) || 0);
+        batchInput.value = s.batchChars;
+        saveSettings();
+    });
     const lenInput = h('input.text_pole', { type: 'number', min: 0, step: 256, value: s.responseLength });
     lenInput.addEventListener('change', () => {
         s.responseLength = Math.max(0, parseInt(lenInput.value, 10) || 0);
@@ -431,6 +438,7 @@ function addSettingsPanel() {
                 h('small.sv-st-hint', null, '通常のチャットと同じく、「送信プロンプトを変更」などの正規表現を各メッセージに適用してから送ります。正規表現で取り除いた部分（ステータス欄など）は、推敲後の本文に自動で戻されます。'),
                 h('label.checkbox_label', null, notifyBox, h('span', null, '他の拡張機能にリクエストを渡す（上級者向け）')),
                 h('small.sv-st-hint', null, '送信内容を書き換える拡張機能を通常チャットで使っている場合だけオンにしてください。オフの方が SillyTavern や他の拡張機能への影響がありません。'),
+                field('一度に推敲する量（文字数の目安、0 = 分割しない）', batchInput, '推敲対象がこれより長いときは、メッセージ単位で何回かに分けて送り、結果を1つのバージョンにまとめます（シーン全体は毎回文脈として送ります）。長いシーンで「524」やタイムアウトになる場合は小さくしてください。1件のメッセージがこれより長い場合は、そのメッセージだけで1回になります。'),
                 field('応答トークン数（0 = プリセット／SillyTavern の設定に従う）', lenInput, 'SceneVault 側では上限を設けません。0 以外を入れたときだけその値を使います。'),
                 field('推敲の方針（空欄 = 既定）', promptArea, '最後のユーザーメッセージ内に含めて送ります。出力形式の指定は自動で付加されます。'),
                 field('「自動改善」の方針（空欄 = 既定）', guideArea),

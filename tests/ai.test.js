@@ -100,6 +100,14 @@ test('a heading echoed by the AI is not kept in the revised text', async () => {
 test('empty upstream errors and Cloudflare timeouts are explained', async () => {
     const { describeError } = await import('../src/ai.js');
     assert.match(describeError(new Error('<none>')), /内容がありませんでした/);
-    assert.match(describeError(new Error('Got response status 524')), /HTTP 524 — .*ストリーミング/);
+    assert.match(describeError(new Error('Got response status 524')), /HTTP 524 — .*一度に推敲する量/);
     assert.match(describeError(new Error('<html>… A timeout occurred … Error code 524')), /タイムアウト/);
+});
+
+test('targets are split into batches of about the given size, in order', async () => {
+    const { splitBatches } = await import('../src/ai.js');
+    const texts = { a: 'x'.repeat(3000), b: 'x'.repeat(3000), c: 'x'.repeat(500), d: 'x'.repeat(9000), e: 'x'.repeat(100) };
+    assert.deepEqual(splitBatches(['a', 'b', 'c', 'd', 'e'], texts, 4000), [['a'], ['b', 'c'], ['d'], ['e']]);
+    assert.deepEqual(splitBatches(['a', 'b'], texts, 0), [['a', 'b']]);
+    assert.deepEqual(splitBatches([], texts, 4000), []);
 });

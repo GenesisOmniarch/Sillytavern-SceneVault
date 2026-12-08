@@ -131,6 +131,34 @@ export function buildPrompt({ scene, texts, targetIds, method, instruction, sett
     return { systemPrompt, prompt, taskText, history };
 }
 
+/**
+ * Splits the target messages into consecutive batches of about `budget`
+ * characters each (a batch always holds at least one message), so that every
+ * request is about as long as a normal chat reply. budget <= 0: one batch.
+ * @param {string[]} targetIds  in scene order
+ * @param {Record<string,string>} texts
+ * @param {number} budget
+ * @returns {string[][]}
+ */
+export function splitBatches(targetIds, texts, budget) {
+    if (!(budget > 0)) return targetIds.length ? [[...targetIds]] : [];
+    const batches = [];
+    let cur = [];
+    let size = 0;
+    for (const id of targetIds) {
+        const len = (texts[id] ?? '').length;
+        if (cur.length && size + len > budget) {
+            batches.push(cur);
+            cur = [];
+            size = 0;
+        }
+        cur.push(id);
+        size += len;
+    }
+    if (cur.length) batches.push(cur);
+    return batches;
+}
+
 /** Rough token estimate good enough for warnings (CJK ≈ 1 token / char). */
 export function estimateTokens(text) {
     const cjk = (text.match(/[　-鿿豈-﫿＀-￯]/g) ?? []).length;
@@ -241,7 +269,7 @@ const HTTP_HINTS = {
     503: '接続先が利用できません（混雑・メンテナンス中）',
     504: '接続先がタイムアウトしました',
     522: '接続先に接続できませんでした（Cloudflare 522）',
-    524: '接続先が約100秒以内に応答せずタイムアウトしました（Cloudflare 524）。長い推敲ではストリーミングをオンにしてください',
+    524: '接続先が約100秒以内に応答を始めずタイムアウトしました（Cloudflare 524）。SceneVault の設定「一度に推敲する量」を小さくするか、部分修正で対象を減らしてください',
 };
 const STATUS_TEXT = { 'Bad Request': 400, Unauthorized: 401, Forbidden: 403, 'Not Found': 404, 'Request Timeout': 408, 'Payload Too Large': 413, 'Too Many Requests': 429, 'Internal Server Error': 500, 'Bad Gateway': 502, 'Service Unavailable': 503, 'Gateway Timeout': 504 };
 
