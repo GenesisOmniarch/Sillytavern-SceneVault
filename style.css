@@ -2695,3 +2695,24 @@ body.sv-selecting #chat {
     flex-wrap: wrap;
     gap: 4px 12px;
 }
+
+.sv-rawview {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.sv-rawsec__head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.sv-rawview__stopped {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: var(--sv-radius-sm, 6px);
+    background: rgba(240, 180, 74, 0.12);
+    border: 1px solid rgba(240, 180, 74, 0.4);
+}

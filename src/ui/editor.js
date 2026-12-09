@@ -1273,6 +1273,7 @@ export class EditorView {
         this.followPaused = false;
         const reasonBtn = h('button.sv-linkbtn', { type: 'button', hidden: true, onclick: () => this.showReasoning() }, icon('fa-brain'), '推論を見る');
         this.lastReasoning = '';
+        this.lastText = '';
         this.followBtn = h('button.sv-linkbtn', {
             type: 'button', hidden: true, onclick: () => {
                 this.followPaused = false;
@@ -1296,10 +1297,10 @@ export class EditorView {
             const sec = (t) => Math.round(t / 1000);
             timeEl.textContent = `${sec(Date.now() - started)}秒${received ? ` · 受信 ${received.toLocaleString()}文字` : ''}`;
             if (!stats) return;
+            if (stats.reasoning) reasonBtn.hidden = false;
             if (received) phaseEl.textContent = this.liveWriting ? 'AIが修正を書いています…' : 'AIが推敲しています…';
             else if (stats.inReasoning) phaseEl.textContent = `AIが推論欄に修正を書いています…（${stats.inReasoning}件）`;
             else if (stats.reasoning) phaseEl.textContent = `AIが考えています…（推論 ${stats.reasoning.toLocaleString()}文字）`;
-            if (stats.reasoning) reasonBtn.hidden = false;
             else if (stats.chunks) phaseEl.textContent = 'AIが応答を始めました…';
             else phaseEl.textContent = `AIの応答を待っています…（${sec(Date.now() - stats.sentAt)}秒）`;
         };
@@ -1341,6 +1342,7 @@ export class EditorView {
                     stats.chars = text.length;
                     received = text.length;
                     this.lastReasoning = stats.reasoningText;
+                    this.lastText = text;
                     const changed = es.feed(text);
                     if (applier.received.length !== run.received.length) {
                         run.received = applier.received.slice();
@@ -1467,12 +1469,15 @@ export class EditorView {
         if (progress && !fatal) {
             run.status = cancelled ? 'cancelled' : 'failed';
             run.error = message;
+            this.lastRaw = err.raw ?? raw;
+            // Kept with the run so that it can still be read after a reload.
+            const cap = (x) => (x && x.length > 300000 ? `${x.slice(0, 300000)}\n…（以下省略）` : x ?? '');
+            run.response = { text: cap(this.lastText || this.lastRaw), reasoning: cap(this.lastReasoning), error: message, at: Date.now() };
             try {
                 await this.session.setPendingRun(run);
             } catch (e) {
                 toast('error', `途中結果の保存に失敗しました: ${e.message}`);
             }
-            this.lastRaw = err.raw ?? raw;
             const n = (run.changes?.length ?? 0) + (run.batchChanges?.length ?? 0);
             toast('warning', `${cancelled ? '中断しました' : '推敲が途中で止まりました'}。ここまでの${n}件の修正は本文に反映済み（未確定）です。続きから再開できます。`, { title: cancelled ? '推敲を中断' : '推敲が途中で止まりました' });
             return;
@@ -1489,7 +1494,7 @@ export class EditorView {
             return;
         }
         console.error('[SceneVault] refine failed', err, raw);
-        this.showResult({ kind: 'error', message, raw: err.raw ?? raw });
+        this.showResult({ kind: 'error', message, raw: err.raw ?? (raw || this.lastText) });
         toast('error', `${message} 本文は変更されていません。`, { title: '推敲に失敗しました' });
     }
 
@@ -1569,7 +1574,10 @@ export class EditorView {
                 button('続きから再開', { size: 'sm', icon: 'fa-play', variant: 'primary', onClick: () => this.resumeRun() }),
                 button('ここまでで確定', { size: 'sm', icon: 'fa-check', onClick: () => this.commitPending() }),
                 button('取り消す', { size: 'sm', icon: 'fa-rotate-left', variant: 'danger', onClick: () => this.discardPending() }),
-                this.lastRaw ? button('AIの応答を表示', { size: 'sm', icon: 'fa-code', onClick: () => this.showRaw(this.lastRaw) }) : null,
+                run.response || this.lastRaw ? button('AIの応答を表示', {
+                    size: 'sm', icon: 'fa-code',
+                    onClick: () => this.showRaw(run.response?.text ?? this.lastRaw, run.response?.reasoning ?? this.lastReasoning, run.response?.error ?? run.error),
+                }) : null,
             ),
             h('p.sv-muted.sv-small', null, '再開すると、同じ内容と受信済みの修正をAIに送り、その続きだけを出力させます。'),
         );
@@ -1704,7 +1712,8 @@ export class EditorView {
 
     showResult(r) {
         this.state.lastResult = r;
-        const showRaw = r.raw ? button('AIの応答を表示', { size: 'sm', icon: 'fa-code', onClick: () => this.showRaw(r.raw) }) : null;
+        const reasoning = this.lastReasoning;
+        const showRaw = r.raw || reasoning ? button('AIの応答を表示', { size: 'sm', icon: 'fa-code', onClick: () => this.showRaw(r.raw ?? '', reasoning, r.kind === 'error' ? r.message : '') }) : null;
         let content;
         if (r.kind === 'ok') {
             const missing = r.coverage.total - r.coverage.matched;
@@ -1772,14 +1781,39 @@ export class EditorView {
         }
     }
 
-    showRaw(raw) {
-        if (this.lastReasoning && this.lastReasoning !== raw) {
-            raw = `【推論（reasoning）${this.lastReasoning.length.toLocaleString()}文字】\n${this.lastReasoning}\n\n【本文】\n${raw}`;
-        }
+    /**
+     * Shows what the AI sent: its reasoning and its answer, separately.
+     * @param {string} text      answer field
+     * @param {string} reasoning reasoning field
+     * @param {string} [stopped] why the reply stopped, if it did
+     */
+    showRaw(text, reasoning = this.lastReasoning, stopped = '') {
+        const area = (value) => h('textarea.sv-input.sv-textarea.sv-raw', { readonly: true, value, rows: 12, spellcheck: false });
+        const copy = (value) => button('コピー', {
+            size: 'sm', icon: 'fa-copy',
+            onClick: async () => {
+                try {
+                    await navigator.clipboard.writeText(value);
+                    toast('success', 'コピーしました。');
+                } catch {
+                    toast('error', 'コピーできませんでした。テキスト欄から選択してコピーしてください。');
+                }
+            },
+        });
+        const section = (title, value, empty) => h('section.sv-rawsec', null,
+            h('div.sv-rawsec__head', null, h('b', null, title), h('span.sv-muted.sv-small', null, `${(value ?? '').length.toLocaleString()}文字`), h('span.sv-msg__spacer'), value ? copy(value) : null),
+            value ? area(value) : h('p.sv-muted.sv-small', null, empty));
+        const body = h('div.sv-rawview', null,
+            stopped ? h('p.sv-small.sv-rawview__stopped', null, icon('fa-scissors'), ` 受信は末尾で途切れています：${truncate(stopped.split('\n')[0], 160)}`) : null,
+            section('推論（reasoning）', reasoning,
+                '推論は受信していません。接続先が推論を送っていないか（送らない設定・非公開の推論）、推論が下の本文に含まれています。'),
+            section('本文（answer）', text, '本文は受信していません。'),
+            h('p.sv-muted.sv-small', null, '推論は、接続先が推論欄（reasoning_content / reasoning）で送ってきたものです。SillyTavern の「思考を表示」の設定に関係なく受信しています。'),
+        );
         openDialog({
             title: 'AIの応答（生データ）',
-            body: h('textarea.sv-input.sv-textarea.sv-raw', { readonly: true, value: raw, rows: 18, spellcheck: false }),
-            width: 'min(820px, 96vw)',
+            body,
+            width: 'min(860px, 96vw)',
             actions: [{ label: '閉じる', variant: 'primary', value: true }],
         });
     }
