@@ -125,6 +125,15 @@ export class EditorView {
         this.summaryEl = h('div.sv-diffsummary', { hidden: true });
         this.listEl = h('div.sv-msglist');
         this.mainEl = h('main.sv-editor__main', null, this.bannerEl, this.summaryEl, this.listEl);
+        // Scrolling by hand while a refinement streams stops the automatic following.
+        const pauseFollow = () => {
+            if (this.state.running && !this.followPaused) {
+                this.followPaused = true;
+                this.followBtn?.removeAttribute('hidden');
+            }
+        };
+        this.mainEl.addEventListener('wheel', pauseFollow, { passive: true });
+        this.mainEl.addEventListener('touchmove', pauseFollow, { passive: true });
 
         // --- side
         this.tabRefine = h('button.sv-tab', { type: 'button', role: 'tab', onclick: () => this.setSideTab('refine') }, icon('fa-wand-magic-sparkles'), 'AI推敲');
@@ -169,7 +178,7 @@ export class EditorView {
     }
 
     async getViewTexts() {
-        if (this.isViewingDraft) return this.session.draft;
+        if (this.isViewingDraft) return this.liveOverlay ? { ...this.session.draft, ...this.liveOverlay } : this.session.draft;
         return this.session.getTexts(this.state.viewRef);
     }
 
@@ -445,12 +454,17 @@ export class EditorView {
         }
         card.textarea = null;
         if (this.state.diffOn && model) {
+            // Same diff as last time (cached object): keep the DOM, which matters
+            // when a streaming refinement re-renders many times a second.
+            if (card.mode !== 'diff' || card.model !== model) card.body.replaceChildren(this.renderDiffBody(m.id, model));
             card.mode = 'diff';
-            card.body.replaceChildren(this.renderDiffBody(m.id, model));
+            card.model = model;
             card.body.title = this.isViewingDraft && !this.locked ? 'ダブルクリックで編集' : '';
         } else {
+            if (card.mode !== 'read' || card.text !== text) card.body.replaceChildren(h('div.sv-msg__text', null, text));
             card.mode = 'read';
-            card.body.replaceChildren(h('div.sv-msg__text', null, text));
+            card.model = null;
+            card.text = text;
             card.body.title = '';
         }
     }
@@ -1168,10 +1182,32 @@ export class EditorView {
     /** Re-renders at most a few times per second while edits stream in. */
     scheduleLiveRender() {
         if (this.liveTimer) return;
-        this.liveTimer = setTimeout(() => {
+        this.liveTimer = setTimeout(async () => {
             this.liveTimer = null;
-            this.render();
-        }, 250);
+            await this.render();
+            this.followLive();
+        }, 120);
+    }
+
+    /** Keeps the message being edited in view, unless the user scrolled away. */
+    followLive() {
+        if (!this.state.running || !this.liveFocus) return;
+        const card = this.cards.get(this.liveFocus);
+        if (!card) return;
+        card.el.classList.add('is-live');
+        for (const [id, c] of this.cards) if (id !== this.liveFocus) c.el.classList.remove('is-live');
+        if (this.followPaused) return;
+        const main = card.el.closest('.sv-editor__main');
+        const target = card.el.querySelector('.sv-hunk:last-of-type') ?? card.el;
+        if (!main) return;
+        const r = target.getBoundingClientRect();
+        const m = main.getBoundingClientRect();
+        if (r.top < m.top + 40 || r.bottom > m.bottom - 40) {
+            this.autoScrolling = true;
+            target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+            clearTimeout(this.autoScrollTimer);
+            this.autoScrollTimer = setTimeout(() => (this.autoScrolling = false), 800);
+        }
     }
 
     async executeRun(run) {
@@ -1202,17 +1238,35 @@ export class EditorView {
         const timeEl = h('span.sv-progress__time', null, '0秒');
         const batchEl = h('span');
         const appliedEl = h('span');
+        const phaseEl = h('b', null, resuming ? '続きを待っています…' : 'AIの応答を待っています…');
+        this.followPaused = false;
+        this.followBtn = h('button.sv-linkbtn', {
+            type: 'button', hidden: true, onclick: () => {
+                this.followPaused = false;
+                this.followBtn.hidden = true;
+                this.followLive();
+            },
+        }, icon('fa-location-crosshairs'), '変更箇所を追う');
         this.progressEl.hidden = false;
         this.progressEl.replaceChildren(h('div.sv-spinner'), h('div.sv-progress__text', null,
-            h('b', null, resuming ? '続きを受信しています…' : 'AIが推敲しています…'),
-            h('span.sv-muted.sv-small', null, `${run.targetIds.length}件のメッセージ · `, batchEl, appliedEl, timeEl)), cancelBtn);
+            phaseEl,
+            h('span.sv-muted.sv-small', null, `${run.targetIds.length}件のメッセージ · `, batchEl, appliedEl, timeEl),
+            this.followBtn), cancelBtn);
         let received = 0;
         let batchStarted = started;
+        // Stream timeline of the current request (also for the diagnostics).
+        let stats = null;
         const applied = () => (run.changes?.length ?? 0) + (run.batchChanges?.length ?? 0);
         const tick = () => {
             const n = applied();
             appliedEl.textContent = n ? `反映 ${n}件 · ` : '';
-            timeEl.textContent = `${Math.round((Date.now() - started) / 1000)}秒${received ? ` · 受信 ${received.toLocaleString()}文字` : ''}`;
+            const sec = (t) => Math.round(t / 1000);
+            timeEl.textContent = `${sec(Date.now() - started)}秒${received ? ` · 受信 ${received.toLocaleString()}文字` : ''}`;
+            if (!stats) return;
+            if (received) phaseEl.textContent = this.liveWriting ? 'AIが修正を書いています…' : 'AIが推敲しています…';
+            else if (stats.reasoning) phaseEl.textContent = `AIが考えています…（推論 ${stats.reasoning.toLocaleString()}文字）`;
+            else if (stats.chunks) phaseEl.textContent = 'AIが応答を始めました…';
+            else phaseEl.textContent = `AIの応答を待っています…（${sec(Date.now() - stats.sentAt)}秒）`;
         };
         const timer = setInterval(tick, 1000);
         this.resultEl.hidden = true;
@@ -1236,7 +1290,17 @@ export class EditorView {
                 tick();
 
                 const es = new EditStream(applier);
-                const sync = (text) => {
+                stats = { stream: req.stream, sentAt: Date.now(), firstChunk: null, firstText: null, firstEdit: null, chunks: 0, reasoning: 0, chars: 0, edits: 0 };
+                this.streamStats = stats;
+                const sync = (text, info) => {
+                    const now = Date.now();
+                    if (info) {
+                        stats.chunks++;
+                        stats.firstChunk ??= now - stats.sentAt;
+                        stats.reasoning = Math.max(stats.reasoning, info.reasoning ?? 0);
+                    }
+                    if (text.length && stats.firstText == null) stats.firstText = now - stats.sentAt;
+                    stats.chars = text.length;
                     received = text.length;
                     const changed = es.feed(text);
                     if (applier.received.length !== run.received.length) {
@@ -1244,11 +1308,22 @@ export class EditorView {
                         run.batchChanges = applier.accepted.slice();
                         run.batchWarnings = applier.warnings.slice();
                     }
-                    if (!changed.length) return;
-                    if (this.scene.headVersionId !== run.baseVersionId) throw new Error('推敲中に履歴が変更されたため中止しました。');
+                    if (changed.length && this.scene.headVersionId !== run.baseVersionId) throw new Error('推敲中に履歴が変更されたため中止しました。');
                     for (const id of changed) this.session.setDraftText(id, applier.build(id).text);
+                    if (changed.length) {
+                        stats.edits = applier.accepted.length;
+                        stats.firstEdit ??= now - stats.sentAt;
+                    }
+                    // The edit still being written is shown as it arrives (not saved until complete).
+                    const t = es.tentative();
+                    const overlay = t ? { [t.messageId]: t.text } : null;
+                    const overlayChanged = JSON.stringify(overlay) !== JSON.stringify(this.liveOverlay);
+                    this.liveOverlay = overlay;
+                    this.liveWriting = Boolean(t);
+                    const focus = t?.messageId ?? changed.at(-1);
+                    if (focus) this.liveFocus = focus;
+                    if (changed.length || overlayChanged) this.scheduleLiveRender();
                     tick();
-                    this.scheduleLiveRender();
                 };
                 raw = '';
                 run.requests = (run.requests ?? 0) + 1;
@@ -1295,10 +1370,14 @@ export class EditorView {
             }
             run.durationMs = (run.durationMs ?? 0) + (Date.now() - started);
             await this.finishRun(run, true, raw);
+            this.explainStreaming();
         } catch (err) {
             run.durationMs = (run.durationMs ?? 0) + (Date.now() - started);
             await this.onRunFailed(run, err, raw, (Date.now() - batchStarted) / 1000, request.stream);
         } finally {
+            this.liveOverlay = null;
+            this.liveWriting = false;
+            this.liveFocus = null;
             // Closes a stalled connection; a no-op for finished requests.
             this.abort?.abort();
             clearInterval(timer);
@@ -1536,6 +1615,32 @@ export class EditorView {
         this.app.deps.saveSettings();
     }
 
+    /** One line about how the last reply arrived (streaming timeline). */
+    streamSummary() {
+        const st = this.streamStats;
+        if (!st) return '';
+        const sec = (ms) => (ms == null ? '—' : `${(ms / 1000).toFixed(1)}秒`);
+        if (!st.stream) return `ストリーミングなし（一括受信） · ${st.chars.toLocaleString()}文字`;
+        return [
+            `応答開始 ${sec(st.firstChunk)}`,
+            st.reasoning ? `推論 ${st.reasoning.toLocaleString()}文字` : null,
+            `本文の受信開始 ${sec(st.firstText)}`,
+            `最初の修正 ${sec(st.firstEdit)}`,
+            `受信 ${st.chars.toLocaleString()}文字 / ${st.chunks <= 1 ? '一括で到着' : `${st.chunks}回に分けて到着`}`,
+        ].filter(Boolean).join(' · ');
+    }
+
+    /** Says why edits did not appear one by one, when the reply came in one piece. */
+    explainStreaming() {
+        const st = this.streamStats;
+        if (!st) return;
+        if (!st.stream) {
+            toast('info', 'ストリーミングがオフのため、応答全体を受け取ってからまとめて反映しました。SceneVault の設定「ストリーミング」をオンにすると、届いた修正から順に反映されます。');
+        } else if (st.chars > 400 && st.chunks <= 3) {
+            toast('warning', `応答が${st.chunks}回でまとめて届いたため、修正を1件ずつ反映できませんでした。接続先（またはプロキシ）がストリーミングを中継せず、生成が終わってから一括で返している可能性があります。`, { title: 'ストリーミングされませんでした' });
+        }
+    }
+
     showResult(r) {
         this.state.lastResult = r;
         const showRaw = r.raw ? button('AIの応答を表示', { size: 'sm', icon: 'fa-code', onClick: () => this.showRaw(r.raw) }) : null;
@@ -1548,9 +1653,11 @@ export class EditorView {
                     h('span', null, h('b', null, String(r.changedIds.length)), '件のメッセージ'),
                     h('span', null, h('b', null, String(r.coverage.total)), '箇所の変更'),
                     h('span', { class: missing ? 'is-warn' : undefined }, '理由 ', h('b', null, `${r.coverage.matched}/${r.coverage.total}`))),
+                this.streamSummary() ? h('p.sv-muted.sv-small', null, this.streamSummary()) : null,
                 h('div.sv-result__actions', null,
                     button('最初の変更へ', { size: 'sm', icon: 'fa-arrow-down', onClick: () => { this.state.hunkCursor = -1; this.navigate(1, true); } }),
-                    showRaw),
+                    showRaw,
+                    button('診断情報をコピー', { size: 'sm', icon: 'fa-copy', onClick: () => this.copyDiagnostics({ message: '(success)', raw: r.raw }) })),
             ];
         } else if (r.kind === 'nochange') {
             content = [h('div.sv-result__title', null, icon('fa-circle-info'), '変更はありませんでした'), h('div.sv-result__actions', null, showRaw)];
@@ -1591,6 +1698,7 @@ export class EditorView {
             `batch: ${this.batchBudget() || 'none'} chars / scene format: ${this.settings.sceneFormat || 'history'} / regex: ${this.settings.applyRegex === false ? 'off' : `on (${req.regexChanged ?? 0} msgs changed)`} / stream: ${req.stream ? 'on' : 'off'} / response length: ${req.responseLength ?? 'preset'} / notify extensions: ${this.settings.notifyExtensions ? 'on' : 'off'}`,
             `messages: ${(req.messages ?? []).map((m) => `${m.role}(${m.content.length})`).join(' → ')}`,
             `error: ${r.message}`,
+            `stream timeline: ${this.streamSummary() || '(none)'}`,
             `AI response head: ${truncate(String(r.raw ?? '').replace(/\s+/g, ' '), 300) || '(none)'}`,
         ];
         const text = lines.join('\n');

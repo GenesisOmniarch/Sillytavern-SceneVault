@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseEdits, serializeEdits, EditApplier, EditStream, visibleText } from '../src/edits.js';
+import { parseEdits, parseOpenEdit, serializeEdits, EditApplier, EditStream, visibleText } from '../src/edits.js';
 
 const scene = { messages: [{ id: 'a', role: 'user', name: 'U' }, { id: 'b', role: 'assistant', name: 'C' }, { id: 'c', role: 'assistant', name: 'C' }] };
 const texts = { a: 'こんにちは。元気？', b: '彼女は笑った。\n「行こう」と言った。\n彼女は笑った。', c: 'The cat sat on the mat.' };
@@ -106,4 +106,18 @@ test('streamed text applies each block once, when it is complete', () => {
 test('serialized edits parse back to the same edits (resume)', () => {
     const edits = parseEdits(edit(2, '言った', '告げた', '強調') + edit(3, 'mat', '', '削除')).edits;
     assert.deepEqual(parseEdits(serializeEdits(edits)).edits, edits);
+});
+
+test('the edit being written is previewed without being accepted', () => {
+    const ap = new EditApplier({ scene, rawTexts: texts, targetIds: ['b', 'c'] });
+    const es = new EditStream(ap);
+    es.feed('<edit id="2">\n<before>「行こう」と言った。</before>\n<after>「行こう」と静か');
+    assert.deepEqual(es.tentative(), { messageId: 'b', text: '彼女は笑った。\n「行こう」と静か\n彼女は笑った。' });
+    assert.equal(ap.accepted.length, 0);
+    es.feed('<edit id="2">\n<before>「行こう」と言った。</before>\n<after>「行こう」と静かに告げた。</after>\n<reas');
+    assert.equal(es.tentative().text, '彼女は笑った。\n「行こう」と静かに告げた。\n彼女は笑った。');
+    es.feed('<edit id="2">\n<before>「行こう」と言った。</before>\n<after>「行こう」と静かに告げた。</after>\n<reason>r</reason>\n</edit>\n<edit id="3"><before>mat</bef');
+    assert.equal(es.tentative(), null);
+    assert.equal(ap.accepted.length, 1);
+    assert.equal(parseOpenEdit('<edit id="3"><before>x</before><after>y</aft').after, 'y');
 });

@@ -231,7 +231,7 @@ async function readStream(result, signal, onProgress, stallMs = 0) {
         started = true;
         const chunk = r.value;
         text = typeof chunk === 'string' ? chunk : chunk?.text ?? text;
-        onProgress?.(text);
+        onProgress?.(text, { reasoning: chunk?.state?.reasoning?.length ?? 0 });
     }
     if (!text.trim()) {
         throw new EmptyResponseError('AIの応答が空でした（ストリーミング）。安全フィルター等でブロックされた可能性があります。SceneVault の設定でストリーミングを「オフ」にして再実行すると、ブロックの理由が表示されます。', '');
@@ -367,7 +367,7 @@ export function streamingDefault() {
  * @param {string|null} [p.profileId]
  * @param {boolean} [p.stream]
  * @param {object|null} [p.presetData]   sampling settings of a named preset (null = current)
- * @param {(text: string) => void} [p.onProgress]
+ * @param {(text: string, info: {reasoning: number}) => void} [p.onProgress]
  * @param {number} [p.stallMs]  stream: fail when no data arrives for this long
  */
 export async function callModel({ messages, responseLength, signal, profileId = null, stream = false, presetData = null, notifyExtensions = false, onProgress, stallMs = 0 }) {

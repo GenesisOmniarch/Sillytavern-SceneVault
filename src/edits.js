@@ -85,6 +85,33 @@ export function parseEdits(raw) {
     return { edits, done, partial, tail };
 }
 
+/**
+ * The edit block still being written at the end of a streamed reply, once
+ * its <before> is complete: `after` is what has arrived of <after> so far.
+ * @param {string} tail text after the last complete block (parseEdits().tail)
+ * @returns {{num: number, before: string, after: string, afterComplete: boolean}|null}
+ */
+export function parseOpenEdit(tail) {
+    const open = /<edit\s+id\s*=\s*["'“”]?\s*#?(\d+)\s*["'“”]?\s*>/i.exec(tail);
+    if (!open) return null;
+    const body = tail.slice(open.index + open[0].length);
+    const b = /<before\s*>([\s\S]*?)<\/before\s*>/i.exec(body);
+    if (!b) return null;
+    const rest = body.slice(b.index + b[0].length);
+    const a = /<after\s*>/i.exec(rest);
+    if (!a) return null;
+    let after = rest.slice(a.index + a[0].length);
+    const close = after.search(/<\/after\s*>/i);
+    const afterComplete = close >= 0;
+    if (afterComplete) after = after.slice(0, close);
+    else after = after.replace(/<[^>]*$/, ''); // a closing tag still arriving
+    const trimEdge = (x) => x.replace(/^[ \t]*\r?\n/, '');
+    let before = trimEdge(b[1]).replace(/\r?\n[ \t]*$/, '').replace(HEADING_RE, '');
+    after = trimEdge(after).replace(HEADING_RE, '');
+    if (afterComplete) after = after.replace(/\r?\n[ \t]*$/, '');
+    return { num: Number(open[1]), before, after, afterComplete };
+}
+
 /** Writes edits back in the canonical format (used to resume a reply). */
 export function serializeEdits(edits) {
     return edits.map((e) => [
@@ -214,14 +241,15 @@ export class EditApplier {
     }
 
     /** Finds where an edit applies; returns the minimal changed span. */
-    locate(sent, edit, spans, from) {
+    locate(sent, edit, spans, from, partial = false) {
         const { before, after } = edit;
         if (!before) {
             // Only an empty message can take an edit without an anchor.
             if (sent.trim()) return null;
             return { span: { start: 0, end: sent.length, text: after }, matchStart: 0 };
         }
-        const [p, s] = commonEdges(before, after);
+        // An <after> still being written only shares a prefix with <before>.
+        const [p, s] = partial ? [commonEdges(before, after)[0], 0] : commonEdges(before, after);
         const text = after.slice(p, after.length - s);
 
         // 1) Exact occurrences.
@@ -263,6 +291,22 @@ export class EditApplier {
         return { span: { start, end, text }, matchStart: pick.matchStart };
     }
 
+    /**
+     * The text of a message with an edit that has not finished arriving,
+     * without accepting it. Null when it cannot be placed (yet).
+     * @param {{num:number, before:string, after:string, afterComplete?:boolean}} edit
+     * @returns {{messageId: string, text: string}|null}
+     */
+    preview(edit) {
+        const msg = this.scene.messages[edit.num - 1];
+        if (!msg || !this.target.has(msg.id) || !edit.before) return null;
+        const sent = this.sentTexts[msg.id] ?? '';
+        const spans = this.spans.get(msg.id) ?? [];
+        const loc = this.locate(sent, edit, spans, this.lastStart.get(msg.id) ?? 0, !edit.afterComplete);
+        if (!loc || typeof loc === 'string') return null;
+        return { messageId: msg.id, text: this.build(msg.id, { ...loc.span, seq: Infinity }).text };
+    }
+
     /** Ids of the messages changed so far. */
     changedIds() {
         return [...this.spans.keys()].filter((id) => this.spans.get(id).length);
@@ -272,11 +316,12 @@ export class EditApplier {
      * The current text of one message.
      * @returns {{text: string, lost: string[]}}
      */
-    build(messageId) {
+    build(messageId, extra = null) {
         const raw = this.rawTexts[messageId] ?? '';
         const sent = this.sentTexts[messageId] ?? raw;
-        const spans = this.spans.get(messageId);
-        if (!spans?.length) return { text: raw, lost: [] };
+        let spans = this.spans.get(messageId) ?? [];
+        if (extra) spans = [...spans, extra].sort((a, b) => a.start - b.start || a.seq - b.seq);
+        if (!spans.length) return { text: raw, lost: [] };
         let out = '';
         let pos = 0;
         for (const sp of spans) {
@@ -344,5 +389,16 @@ export class EditStream {
         }
         this.count = Math.max(this.count, r.edits.length);
         return [...changed];
+    }
+
+    /**
+     * The edit currently being written, applied tentatively (for display
+     * only; it is accepted once its block is complete).
+     * @returns {{messageId: string, text: string}|null}
+     */
+    tentative() {
+        if (this.done) return null;
+        const open = parseOpenEdit(this.tail);
+        return open ? this.applier.preview(open) : null;
     }
 }

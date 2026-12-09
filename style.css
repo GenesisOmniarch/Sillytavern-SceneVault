@@ -2669,3 +2669,9 @@ body.sv-selecting #chat {
 }
 
 .sv-result p.sv-small { white-space: pre-wrap; }
+
+/* Message being edited by a streaming refinement */
+.is-running .sv-msg.is-live {
+    box-shadow: 0 0 0 2px var(--sv-accent);
+    transition: box-shadow 0.2s;
+}
