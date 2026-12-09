@@ -15,7 +15,7 @@ import { h, icon, toast, openDialog, tagInput, applyThemeClass } from './src/ui/
 import { formatDate, parseTags, truncate } from './src/util.js';
 import { listProfiles, listPresetNames, PRESET_CURRENT, PRESET_NONE, CONNECTION_CURRENT } from './src/connection.js';
 
-const VERSION = '1.7.6';
+const VERSION = '1.7.7';
 
 const DEFAULT_SETTINGS = Object.freeze({
     storage: 'server',
@@ -27,6 +27,7 @@ const DEFAULT_SETTINGS = Object.freeze({
     stream: 'on',
     reasoningEffort: '',
     notifyExtensions: false,
+    autoContinue: true,
     applyRegex: true,
     sceneFormat: 'history',
     batchChars: 0,
@@ -390,6 +391,12 @@ function addSettingsPanel() {
         s.notifyExtensions = notifyBox.checked;
         saveSettings();
     });
+    const contBox = h('input', { type: 'checkbox' });
+    contBox.checked = s.autoContinue !== false;
+    contBox.addEventListener('change', () => {
+        s.autoContinue = contBox.checked;
+        saveSettings();
+    });
     streamSel.addEventListener('change', () => {
         s.stream = streamSel.value;
         saveSettings();
@@ -453,6 +460,8 @@ function addSettingsPanel() {
                 field('プロンプトの並び', layoutSel, '「通常チャットと同じ」: シーンの後に推敲依頼（ユーザーメッセージ）を入れ、その後ろに履歴後のプロンプトが続きます。「必ず最後」: 推敲依頼を最後のユーザーメッセージにします。編集画面の「送信内容を確認」で実際の内容を確認できます。'),
                 field('ストリーミング', streamSel, '推敲ではシーン全体を書き直すため応答が長く、ストリーミングなしでは途中の中継サーバー（Cloudflare など）が約100秒でタイムアウトすることがあります（エラー 524）。接続先がストリーミングに対応していない場合だけオフにしてください。'),
                 field('推敲時のAIの推論（思考）の量', effortSel, '推敲のリクエストにだけ reasoning_effort を付けて送ります。推論はAIが書き始める前に行われ、出力トークンとして課金されることが多いため、「少なめ」にすると応答開始が早くなり（Cloudflare 524 の回避）、料金も下がります。接続先が対応していない場合はエラーになるか無視されるので、その場合は「指定しない」に戻してください。Custom（OpenAI互換）接続では「追加のボディパラメーター」に足して送ります（通常のチャットの設定は変わりません）。'),
+                h('label.checkbox_label', null, contBox, h('span', null, '応答が途切れたら自動で続きを要求する')),
+                h('small.sv-st-hint', null, '応答が長く、応答トークン数の上限や接続切れで途中で終わった場合に、受信済みの修正を保存したうえで、その続きだけを自動で出力させます（新しい修正が届かなくなったら止まります）。「中断」ボタンで止めた場合は自動では再開しません。'),
                 h('label.checkbox_label', null, regexBox, h('span', null, '正規表現（Regex 拡張機能）を適用する')),
                 h('small.sv-st-hint', null, '通常のチャットと同じく、「送信プロンプトを変更」などの正規表現を各メッセージに適用してから送ります。正規表現で取り除いた部分（ステータス欄など）は、推敲後の本文に自動で戻されます。'),
                 h('label.checkbox_label', null, notifyBox, h('span', null, '他の拡張機能にリクエストを渡す（上級者向け）')),

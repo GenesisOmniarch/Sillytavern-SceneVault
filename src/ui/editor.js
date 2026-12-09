@@ -14,6 +14,9 @@ import { promptTexts as regexPromptTexts } from '../regex.js';
 
 /** Waits before retrying a failed connection (ms). */
 const RETRY_DELAYS = [3000, 10000];
+const AUTO_CONTINUE_MAX = 100;
+/** Waits before re-requesting a continuation that brought nothing (connection failures). */
+const STUCK_DELAYS = [5000, 15000, 30000];
 
 /** setTimeout that ends early (with GenerationCancelled) when the run is cancelled. */
 function abortableDelay(ms, signal) {
@@ -1513,6 +1516,7 @@ export class EditorView {
             h('span.sv-muted.sv-small', null, `${run.targetIds.length}件のメッセージ · `, batchEl, appliedEl, timeEl),
             h('span.sv-progress__links', null, reasonBtn, this.followBtn)), cancelBtn);
         let received = 0;
+        let autoN = 0;
         let batchStarted = started;
         // Stream timeline of the current request (also for the diagnostics).
         let stats = null;
@@ -1522,14 +1526,17 @@ export class EditorView {
             appliedEl.textContent = n ? `反映 ${n}件 · ` : '';
             const sec = (t) => Math.round(t / 1000);
             timeEl.textContent = `${sec(Date.now() - started)}秒${received ? ` · 受信 ${received.toLocaleString()}文字` : ''}`;
-            if (!stats) return;
+            if (!stats) {
+                if (autoN) phaseEl.textContent = `応答が途切れたので続きを要求しています（自動再開 ${autoN}回目）…`;
+                return;
+            }
             if (stats.reasoning) reasonBtn.hidden = false;
             if (stats.retry) phaseEl.textContent = `接続に失敗しました。${Math.max(0, Math.ceil((stats.retry.at - Date.now()) / 1000))}秒後に再試行します（${stats.retry.n}/${RETRY_DELAYS.length}）…`;
             else if (received) phaseEl.textContent = this.liveWriting ? 'AIが修正を書いています…' : 'AIが推敲しています…';
             else if (stats.inReasoning) phaseEl.textContent = `AIが推論欄に修正を書いています…（${stats.inReasoning}件）`;
             else if (stats.reasoning) phaseEl.textContent = `AIが考えています…（推論 ${stats.reasoning.toLocaleString()}文字）`;
             else if (stats.chunks) phaseEl.textContent = 'AIが応答を始めました…';
-            else phaseEl.textContent = `AIの応答を待っています…（${sec(Date.now() - stats.sentAt)}秒）`;
+            else phaseEl.textContent = `${autoN ? `応答が途切れたので続きを要求しました（自動再開 ${autoN}回目）。` : ''}AIの応答を待っています…（${sec(Date.now() - stats.sentAt)}秒）`;
         };
         const timer = setInterval(tick, 1000);
         this.resultEl.hidden = true;
@@ -1544,131 +1551,173 @@ export class EditorView {
                 batchEl.textContent = run.batches.length > 1 ? `${b + 1}/${run.batches.length}回目 · ` : '';
                 received = 0;
                 batchStarted = Date.now();
-                // A resumed request repeats the same prompt, then the edits already received.
-                const prior = run.received.length;
-                const messages = prior ? [...req.messages, ...continuationMessages(serializeEdits(run.received))] : req.messages;
-                this.lastRequest = { ...req, messages };
-                // Edits replayed from an earlier attempt (regex output may differ slightly).
-                for (const id of applier.changedIds()) this.session.setDraftText(id, applier.build(id).text);
-                this.scheduleLiveRender(applier.changedIds());
-                tick();
-
-                const es = new EditStream(applier);
-                stats = { stream: req.stream, sentAt: Date.now(), firstChunk: null, firstText: null, firstEdit: null, chunks: 0, reasoning: 0, reasoningText: '', chars: 0, edits: 0, inReasoning: 0 };
-                this.streamStats = stats;
-                // Edits found in the reasoning field: some proxies put the answer there.
-                const reasoningEdits = () => (es.count === 0 && !es.done && /<edit\s+id/i.test(stats.reasoningText) ? stats.reasoningText : null);
-                const sync = (text, info, final = false) => {
-                    const now = Date.now();
-                    if (info) {
-                        stats.chunks++;
-                        stats.firstChunk ??= now - stats.sentAt;
-                        stats.reasoning = Math.max(stats.reasoning, info.reasoning ?? 0);
-                        if (typeof info.reasoningText === 'string') stats.reasoningText = info.reasoningText;
-                    }
-                    if (text.length && stats.firstText == null) stats.firstText = now - stats.sentAt;
-                    stats.chars = text.length;
-                    received = text.length;
-                    this.lastReasoning = stats.reasoningText;
-                    this.lastText = text;
-                    const changed = es.feed(text, { final });
-                    if (applier.received.length !== run.received.length) {
-                        run.received = applier.received.slice();
-                        run.batchChanges = applier.accepted.slice();
-                        run.batchWarnings = applier.warnings.slice();
-                    }
-                    if (changed.length && this.scene.headVersionId !== run.baseVersionId) throw new Error('推敲中に履歴が変更されたため中止しました。');
-                    for (const id of changed) this.session.setDraftText(id, applier.build(id).text);
-                    for (const id of changed) this.liveDirty.add(id);
-                    if (changed.length) {
-                        stats.edits = applier.accepted.length;
-                        stats.firstEdit ??= now - stats.sentAt;
-                    }
-                    // The edit still being written is shown as it arrives (not saved until complete).
-                    let t = es.tentative();
-                    let overlay = t ? { [t.messageId]: t.text } : null;
-                    const fromReasoning = !text.trim() ? reasoningEdits() : null;
-                    if (fromReasoning && now - (stats.previewAt ?? 0) > 300) {
-                        // Shown, not accepted: it is adopted only if the answer field stays empty.
-                        stats.previewAt = now;
-                        const preview = this.previewEdits(applier, fromReasoning);
-                        overlay = preview.overlay;
-                        t = preview.focus ? { messageId: preview.focus } : null;
-                        stats.inReasoning = preview.count;
-                    } else if (fromReasoning) {
-                        overlay = this.liveOverlay;
-                        t = this.liveFocus ? { messageId: this.liveFocus } : null;
-                    }
-                    const overlayChanged = JSON.stringify(overlay) !== JSON.stringify(this.liveOverlay);
-                    this.liveOverlay = overlay;
-                    this.liveWriting = Boolean(t);
-                    const focus = t?.messageId ?? changed.at(-1);
-                    if (focus) this.liveFocus = focus;
-                    if (changed.length || overlayChanged) this.scheduleLiveRender();
+                // One request; on a cut-off reply (length limit, dropped connection) the
+                // continuation is requested automatically as long as each reply brings new edits.
+                const requestOnce = async () => {
+                    // A resumed request repeats the same prompt, then the edits already received.
+                    const prior = run.received.length;
+                    const messages = prior ? [...req.messages, ...continuationMessages(serializeEdits(run.received))] : req.messages;
+                    this.lastRequest = { ...req, messages };
+                    // Edits replayed from an earlier attempt (regex output may differ slightly).
+                    for (const id of applier.changedIds()) this.session.setDraftText(id, applier.build(id).text);
+                    this.scheduleLiveRender(applier.changedIds());
                     tick();
+
+                    const es = new EditStream(applier);
+                    stats = { stream: req.stream, sentAt: Date.now(), firstChunk: null, firstText: null, firstEdit: null, chunks: 0, reasoning: 0, reasoningText: '', chars: 0, edits: 0, inReasoning: 0 };
+                    this.streamStats = stats;
+                    // Edits found in the reasoning field: some proxies put the answer there.
+                    const reasoningEdits = () => (es.count === 0 && !es.done && /<edit\s+id/i.test(stats.reasoningText) ? stats.reasoningText : null);
+                    const sync = (text, info, final = false) => {
+                        const now = Date.now();
+                        if (info) {
+                            stats.chunks++;
+                            stats.firstChunk ??= now - stats.sentAt;
+                            stats.reasoning = Math.max(stats.reasoning, info.reasoning ?? 0);
+                            if (typeof info.reasoningText === 'string') stats.reasoningText = info.reasoningText;
+                        }
+                        if (text.length && stats.firstText == null) stats.firstText = now - stats.sentAt;
+                        stats.chars = text.length;
+                        received = text.length;
+                        this.lastReasoning = stats.reasoningText;
+                        this.lastText = text;
+                        const changed = es.feed(text, { final });
+                        if (applier.received.length !== run.received.length) {
+                            run.received = applier.received.slice();
+                            run.batchChanges = applier.accepted.slice();
+                            run.batchWarnings = applier.warnings.slice();
+                        }
+                        if (changed.length && this.scene.headVersionId !== run.baseVersionId) throw new Error('推敲中に履歴が変更されたため中止しました。');
+                        for (const id of changed) this.session.setDraftText(id, applier.build(id).text);
+                        for (const id of changed) this.liveDirty.add(id);
+                        if (changed.length) {
+                            stats.edits = applier.accepted.length;
+                            stats.firstEdit ??= now - stats.sentAt;
+                        }
+                        // The edit still being written is shown as it arrives (not saved until complete).
+                        let t = es.tentative();
+                        let overlay = t ? { [t.messageId]: t.text } : null;
+                        const fromReasoning = !text.trim() ? reasoningEdits() : null;
+                        if (fromReasoning && now - (stats.previewAt ?? 0) > 300) {
+                            // Shown, not accepted: it is adopted only if the answer field stays empty.
+                            stats.previewAt = now;
+                            const preview = this.previewEdits(applier, fromReasoning);
+                            overlay = preview.overlay;
+                            t = preview.focus ? { messageId: preview.focus } : null;
+                            stats.inReasoning = preview.count;
+                        } else if (fromReasoning) {
+                            overlay = this.liveOverlay;
+                            t = this.liveFocus ? { messageId: this.liveFocus } : null;
+                        }
+                        const overlayChanged = JSON.stringify(overlay) !== JSON.stringify(this.liveOverlay);
+                        this.liveOverlay = overlay;
+                        this.liveWriting = Boolean(t);
+                        const focus = t?.messageId ?? changed.at(-1);
+                        if (focus) this.liveFocus = focus;
+                        if (changed.length || overlayChanged) this.scheduleLiveRender();
+                        tick();
+                    };
+                    raw = '';
+                    // A connection that failed before anything arrived (network / DNS hiccup,
+                    // 502/503) is retried a couple of times; nothing was generated, so it costs nothing.
+                    for (let attempt = 0; ; attempt++) {
+                        run.requests = (run.requests ?? 0) + 1;
+                        try {
+                            raw = await callModel({
+                                messages, responseLength: req.responseLength, signal: this.abort.signal, profileId: req.profileId,
+                                stream: req.stream, presetData: req.presetData, extraPayload: req.extraPayload,
+                                notifyExtensions: Boolean(this.settings.notifyExtensions),
+                                onProgress: sync,
+                                stallMs: this.stallMs(),
+                            });
+                            break;
+                        } catch (err) {
+                            const transient = !(err instanceof GenerationCancelled) && !stats.chunks && /HTTP 50[23]\b/.test(err.message);
+                            if (transient && attempt < RETRY_DELAYS.length) {
+                                const wait = RETRY_DELAYS[attempt];
+                                stats.retry = { at: Date.now() + wait, n: attempt + 1 };
+                                tick();
+                                try {
+                                    await abortableDelay(wait, this.abort.signal);
+                                } finally {
+                                    stats.retry = null;
+                                }
+                                stats.sentAt = Date.now();
+                                tick();
+                                continue;
+                            }
+                            // Keep the edits that came in the reasoning field, so the run can be resumed.
+                            const r = reasoningEdits();
+                            if (r) sync(r);
+                            throw err;
+                        }
+                    }
+                    if (raw === stats.reasoningText && raw) {
+                        run.warnings.push('接続先が修正を本文ではなく推論欄（reasoning）で返したため、推論欄の内容を使いました。');
+                    }
+                    sync(raw, null, true);
+                    // An answer without edits, while the reasoning field has them.
+                    if (es.count === 0 && !es.done && raw !== stats.reasoningText && /<edit\s+id/i.test(stats.reasoningText)) {
+                        run.warnings.push('本文に修正が見つからなかったため、推論欄（reasoning）にあった修正を使いました。');
+                        const answer = raw;
+                        raw = stats.reasoningText;
+                        sync(raw, null, true);
+                        this.lastText = answer;
+                    }
+
+                    let legacy = null;
+                    if (es.count === 0 && !es.done) {
+                        // A model that ignored the format and rewrote whole messages.
+                        const parsed = parseResponse(raw);
+                        if (parsed.revised.size) {
+                            legacy = applyResult({ scene: this.scene, baseTexts: applier.rawTexts, promptTexts: req.promptTexts, targetIds: ids, parsed });
+                        } else if (!prior && !es.partial) {
+                            throw Object.assign(new Error(`AIの応答を解釈できませんでした。${explainNoEdits(raw)}`), { raw });
+                        }
+                    }
+                    if (!legacy && !es.done) {
+                        throw Object.assign(new Error(es.partial
+                            ? '応答が修正の途中で途切れました。応答トークン数の上限に達したか、接続が切れた可能性があります。'
+                            : '応答が終了の合図（<done/>）なしで終わりました。応答トークン数の上限に達した可能性があります。'), { raw, incomplete: true });
+                    }
+                    return legacy;
                 };
-                raw = '';
-                // A connection that failed before anything arrived (network / DNS hiccup,
-                // 502/503) is retried a couple of times; nothing was generated, so it costs nothing.
-                for (let attempt = 0; ; attempt++) {
-                    run.requests = (run.requests ?? 0) + 1;
+                let legacy = null;
+                let stuck = 0;
+                for (let cont = 0; ; cont++) {
+                    const before = applier.received.length;
                     try {
-                        raw = await callModel({
-                            messages, responseLength: req.responseLength, signal: this.abort.signal, profileId: req.profileId,
-                            stream: req.stream, presetData: req.presetData, extraPayload: req.extraPayload,
-                            notifyExtensions: Boolean(this.settings.notifyExtensions),
-                            onProgress: sync,
-                            stallMs: this.stallMs(),
-                        });
+                        legacy = await requestOnce();
                         break;
                     } catch (err) {
-                        const transient = !(err instanceof GenerationCancelled) && !stats.chunks && /HTTP 50[23]\b/.test(err.message);
-                        if (transient && attempt < RETRY_DELAYS.length) {
-                            const wait = RETRY_DELAYS[attempt];
-                            stats.retry = { at: Date.now() + wait, n: attempt + 1 };
-                            tick();
-                            try {
-                                await abortableDelay(wait, this.abort.signal);
-                            } finally {
-                                stats.retry = null;
-                            }
-                            stats.sentAt = Date.now();
-                            tick();
-                            continue;
+                        const gained = applier.received.length > before;
+                        stuck = gained ? 0 : stuck + 1;
+                        const cut = !(err instanceof GenerationCancelled) && !/検証エラー|履歴が変更/.test(err.message)
+                            && (err.incomplete || err.name === 'StreamStalledError' || (stats?.chunks ?? 0) > 0
+                                || /HTTP 5\d\d|\b52[0-9]\b|timed? ?out|タイムアウト|ECONN|ENOTFOUND|EAI_AGAIN|fetch failed|network|接続/i.test(err.message));
+                        // Without new edits, only once a run is under way (a connection failure while
+                        // continuing), and a few times: the same request failing for good stops here.
+                        const canRetry = gained || (applier.received.length > 0 && stuck <= STUCK_DELAYS.length);
+                        if (!cut || !canRetry || cont >= AUTO_CONTINUE_MAX || this.settings.autoContinue === false) throw err;
+                        run.autoContinues = (run.autoContinues ?? 0) + 1;
+                        autoN++;
+                        // Progress is on disk before the next request.
+                        try {
+                            await this.session.setPendingRun(run);
+                        } catch (e) {
+                            console.error('[SceneVault] could not save progress', e);
                         }
-                        // Keep the edits that came in the reasoning field, so the run can be resumed.
-                        const r = reasoningEdits();
-                        if (r) sync(r);
-                        throw err;
+                        // Closes the dropped request (SillyTavern may keep it open).
+                        if (!err.incomplete && !routeIsAbortable(this.currentProfileId)) requestStop();
+                        const old = this.abort;
+                        this.abort = new AbortController();
+                        old.abort();
+                        console.info(`[SceneVault] reply cut off (${err.message}); continuing automatically (${autoN})`);
+                        stats = null;
+                        received = 0;
+                        tick();
+                        await abortableDelay(gained ? 1000 : STUCK_DELAYS[stuck - 1], this.abort.signal);
                     }
-                }
-                if (raw === stats.reasoningText && raw) {
-                    run.warnings.push('接続先が修正を本文ではなく推論欄（reasoning）で返したため、推論欄の内容を使いました。');
-                }
-                sync(raw, null, true);
-                // An answer without edits, while the reasoning field has them.
-                if (es.count === 0 && !es.done && raw !== stats.reasoningText && /<edit\s+id/i.test(stats.reasoningText)) {
-                    run.warnings.push('本文に修正が見つからなかったため、推論欄（reasoning）にあった修正を使いました。');
-                    const answer = raw;
-                    raw = stats.reasoningText;
-                    sync(raw, null, true);
-                    this.lastText = answer;
-                }
-
-                let legacy = null;
-                if (es.count === 0 && !es.done) {
-                    // A model that ignored the format and rewrote whole messages.
-                    const parsed = parseResponse(raw);
-                    if (parsed.revised.size) {
-                        legacy = applyResult({ scene: this.scene, baseTexts: applier.rawTexts, promptTexts: req.promptTexts, targetIds: ids, parsed });
-                    } else if (!prior) {
-                        throw Object.assign(new Error(`AIの応答を解釈できませんでした。${explainNoEdits(raw)}`), { raw });
-                    }
-                }
-                if (!legacy && !es.done) {
-                    throw Object.assign(new Error(es.partial
-                        ? '応答が修正の途中で途切れました。応答トークン数の上限に達したか、接続が切れた可能性があります。'
-                        : '応答が終了の合図（<done/>）なしで終わりました。応答トークン数の上限に達した可能性があります。'), { raw, incomplete: true });
                 }
 
                 if (legacy) {
