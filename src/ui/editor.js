@@ -1247,11 +1247,11 @@ export class EditorView {
     /** Applies a reply pasted by the user (e.g. copied from the raw view before a reload). */
     async pasteResponse() {
         if (this.state.running) return;
-        const area = h('textarea.sv-input.sv-textarea.sv-raw', { rows: 14, spellcheck: false, placeholder: '<edit id="3">\n<before>…</before>\n<after>…</after>\n<reason>…</reason>\n</edit>\n…' });
+        const area = h('textarea.sv-input.sv-textarea.sv-raw', { rows: 14, spellcheck: false, placeholder: '<edit>\n<before>…</before>\n<after>…</after>\n<reason>…</reason>\n</edit>\n…' });
         const { result } = openDialog({
             title: 'AIの応答を貼り付けて取り込む',
             body: h('div.sv-rawview', null,
-                h('p.sv-small', null, '推敲の応答（<edit id="番号">…</edit> の並び）を貼り付けると、その修正を本文に反映します。メッセージ番号はこのシーンの番号です。'),
+                h('p.sv-small', null, '推敲の応答（<edit>…</edit> の並び）を貼り付けると、その修正を本文に反映します。修正箇所は <before> の文字列で本文から探します。'),
                 area),
             width: 'min(820px, 96vw)',
             actions: [
@@ -1567,7 +1567,7 @@ export class EditorView {
                     stats = { stream: req.stream, sentAt: Date.now(), firstChunk: null, firstText: null, firstEdit: null, chunks: 0, reasoning: 0, reasoningText: '', chars: 0, edits: 0, inReasoning: 0 };
                     this.streamStats = stats;
                     // Edits found in the reasoning field: some proxies put the answer there.
-                    const reasoningEdits = () => (es.count === 0 && !es.done && /<edit\s+id/i.test(stats.reasoningText) ? stats.reasoningText : null);
+                    const reasoningEdits = () => (es.count === 0 && !es.done && /<edit\b/i.test(stats.reasoningText) ? stats.reasoningText : null);
                     const sync = (text, info, final = false) => {
                         const now = Date.now();
                         if (info) {
@@ -1657,7 +1657,7 @@ export class EditorView {
                     }
                     sync(raw, null, true);
                     // An answer without edits, while the reasoning field has them.
-                    if (es.count === 0 && !es.done && raw !== stats.reasoningText && /<edit\s+id/i.test(stats.reasoningText)) {
+                    if (es.count === 0 && !es.done && raw !== stats.reasoningText && /<edit\b/i.test(stats.reasoningText)) {
                         run.warnings.push('本文に修正が見つからなかったため、推論欄（reasoning）にあった修正を使いました。');
                         const answer = raw;
                         raw = stats.reasoningText;
@@ -1697,7 +1697,9 @@ export class EditorView {
                                 || /HTTP 5\d\d|\b52[0-9]\b|timed? ?out|タイムアウト|ECONN|ENOTFOUND|EAI_AGAIN|fetch failed|network|接続/i.test(err.message));
                         // Without new edits, only once a run is under way (a connection failure while
                         // continuing), and a few times: the same request failing for good stops here.
-                        const canRetry = gained || (applier.received.length > 0 && stuck <= STUCK_DELAYS.length);
+                        // Nothing came back at all (524, network): worth asking again a few times.
+                        const noReply = !(stats?.chunks > 0) && !err.incomplete && err.name !== 'StreamStalledError';
+                        const canRetry = gained || (noReply && applier.received.length > 0 && stuck <= STUCK_DELAYS.length);
                         if (!cut || !canRetry || cont >= AUTO_CONTINUE_MAX || this.settings.autoContinue === false) throw err;
                         run.autoContinues = (run.autoContinues ?? 0) + 1;
                         autoN++;
@@ -2099,7 +2101,7 @@ export class EditorView {
             `error: ${r.message}`,
             `reasoning effort: preset ${req.presetEffort || '-'} → ${req.reasoningEffort || 'not sent'}${req.extraPayload && Object.keys(req.extraPayload).length ? ` (${Object.keys(req.extraPayload).join(', ')})` : ''}`,
             `stream timeline: ${this.streamSummary() || '(none)'}`,
-            `reasoning: ${(this.lastReasoning ?? '').length} chars / contains <edit>: ${/<edit\s+id/i.test(this.lastReasoning ?? '') ? 'yes' : 'no'}`,
+            `reasoning: ${(this.lastReasoning ?? '').length} chars / contains <edit>: ${/<edit\b/i.test(this.lastReasoning ?? '') ? 'yes' : 'no'}`,
             `AI response head: ${truncate(String(r.raw ?? '').replace(/\s+/g, ' '), 300) || '(none)'}`,
         ];
         const text = lines.join('\n');

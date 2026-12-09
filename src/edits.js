@@ -3,15 +3,16 @@
  *
  * The AI does not rewrite whole messages. It answers with a list of edits
  *
- *   <edit id="3">
- *   <before>text copied verbatim from message #3</before>
+ *   <edit>
+ *   <before>text copied verbatim from the scene</before>
  *   <after>replacement (empty = delete)</after>
  *   <reason>why</reason>
  *   </edit>
  *   …
  *   <done/>
  *
- * so the output costs only as much as the changes themselves. Edits are
+ * so the output costs only as much as the changes themselves. <before> alone
+ * locates an edit (a message number, if the AI writes one, is only a hint). Edits are
  * parsed while the reply is still streaming and applied one by one; the
  * completed blocks are what a resumed request sends back to the AI so that it
  * can continue after an interrupted stream.
@@ -19,7 +20,35 @@
 
 import { restoreRegexed } from './regex.js';
 
-const OPEN_RE = /<edit\s+id\s*=\s*["'“”]?\s*#?(\d+)\s*["'“”]?\s*>/gi;
+/** Opening tag of an edit block, whatever its attributes (`<edits>` is not one). */
+const OPEN_RE = /<edit\b([^>]*)>/gi;
+
+/** Half-width digits (models sometimes write ３ for 3). */
+function asciiDigits(text) {
+    return String(text ?? '').replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+}
+
+/**
+ * Message number from the attributes of an opening tag: `id="3"`, `id=3`,
+ * `id="#3"`, `id="[#3 名前]"`, `id="3-1"`, `message="3"`, `id="３"`, …
+ * @returns {number|null}
+ */
+export function editNumber(attrs) {
+    const a = asciiDigits(attrs);
+    const named = /\b(?:id|message|msg|message_id|num|number|no|index|target)\s*=\s*["'“”‘’]?[^"'“”‘’>\d]*?(\d+)/i.exec(a);
+    if (named) return Number(named[1]);
+    const any = /(\d+)/.exec(a);
+    return any ? Number(any[1]) : null;
+}
+
+/** Message number written inside a block (`<id>3</id>`, a `[#3 名前]` heading), if any. */
+function numberInBlock(block) {
+    const b = asciiDigits(block);
+    const tag = /<(id|message|msg|num|number|no)\s*>\s*\[?#?\s*(\d+)[^<]*<\/\1\s*>/i.exec(b);
+    if (tag) return Number(tag[2]);
+    const heading = /<before\s*>\s*\[#(\d+)/i.exec(b);
+    return heading ? Number(heading[1]) : null;
+}
 const CLOSE_RE = /<\/edit\b[^>]*>/i;
 const DONE_RE = /<done\s*\/?\s*>|<\/edits\s*>/i;
 const HEADING_RE = /^\s*\[#\d+[^\]\n]*\]\s*\n/;
@@ -90,7 +119,10 @@ export function parseEdits(raw, { final = false } = {}) {
     const opens = [];
     let m;
     OPEN_RE.lastIndex = 0;
-    while ((m = OPEN_RE.exec(text))) opens.push({ num: Number(m[1]), start: m.index, body: m.index + m[0].length });
+    while ((m = OPEN_RE.exec(text))) {
+        if (/\/\s*$/.test(m[1])) continue; // <edit/>
+        opens.push({ num: editNumber(m[1]), start: m.index, body: m.index + m[0].length });
+    }
     const edits = [];
     let end = 0;
     for (let i = 0; i < opens.length; i++) {
@@ -120,7 +152,7 @@ export function parseEdits(raw, { final = false } = {}) {
         if (before != null) before = before.replace(HEADING_RE, '');
         if (after != null) after = after.replace(HEADING_RE, '');
         const reason = (tagBody(block, 'reason') ?? '').trim();
-        edits.push({ num: o.num, before, after, reason });
+        edits.push({ num: o.num ?? numberInBlock(block), before, after, reason });
         end = blockEnd;
     }
     const tail = text.slice(end);
@@ -136,7 +168,7 @@ export function parseEdits(raw, { final = false } = {}) {
  * @returns {{num: number, before: string, after: string, afterComplete: boolean}|null}
  */
 export function parseOpenEdit(tail) {
-    const open = /<edit\s+id\s*=\s*["'“”]?\s*#?(\d+)\s*["'“”]?\s*>/i.exec(tail);
+    const open = /<edit\b([^>]*)>/i.exec(tail);
     if (!open) return null;
     const body = tail.slice(open.index + open[0].length);
     const b = /<before\s*>([\s\S]*?)<\/before\s*>/i.exec(body);
@@ -153,13 +185,13 @@ export function parseOpenEdit(tail) {
     let before = trimEdge(b[1]).replace(/\r?\n[ \t]*$/, '').replace(HEADING_RE, '');
     after = trimEdge(after).replace(HEADING_RE, '');
     if (afterComplete) after = after.replace(/\r?\n[ \t]*$/, '');
-    return { num: Number(open[1]), before, after, afterComplete };
+    return { num: editNumber(open[1]) ?? numberInBlock(body), before, after, afterComplete };
 }
 
 /** Writes edits back in the canonical format (used to resume a reply). */
 export function serializeEdits(edits) {
     return edits.map((e) => [
-        `<edit id="${e.num}">`,
+        '<edit>',
         `<before>${e.before ?? ''}</before>`,
         `<after>${e.after ?? ''}</after>`,
         `<reason>${e.reason ?? ''}</reason>`,
@@ -249,37 +281,71 @@ export class EditApplier {
      * @param {ParsedEdit} edit
      * @returns {{ok: boolean, messageId: string|null}}
      */
-    add(edit) {
-        this.received.push(edit);
-        const msg = this.scene.messages[edit.num - 1];
-        const label = `#${edit.num}`;
-        const reject = (text) => {
-            if (text) this.warnings.push(text);
-            return { ok: false, messageId: msg?.id ?? null };
-        };
-        if (!msg) return reject(`存在しないメッセージ番号 ${edit.num} への修正を無視しました。`);
-        if (!this.target.has(msg.id)) return reject(`推敲対象外のメッセージ ${label} への修正を無視しました（変更していません）。`);
-        if (edit.before == null || edit.after == null) return reject(`メッセージ ${label} の修正の形式が不完全だったため無視しました。`);
-        if (edit.before === edit.after) return reject(null);
+    /**
+     * The message an edit belongs to. The number the AI gave is tried first;
+     * when it is missing, unreadable or wrong (the text is not in that message),
+     * the one target message whose text holds <before> is used.
+     * @returns {{msg: object|null, loc: any, named: object|null}}
+     */
+    resolve(edit, partial = false) {
+        const n = Number(edit.num);
+        const named = Number.isInteger(n) && n > 0 ? this.scene.messages[n - 1] ?? null : null;
+        const at = (m) => this.locate(this.sentTexts[m.id] ?? '', edit, this.spans.get(m.id) ?? [], this.lastStart.get(m.id) ?? 0, partial);
+        // A number, when the AI wrote one, is only a hint.
+        if (named && this.target.has(named.id)) {
+            const loc = at(named);
+            if (loc) return { msg: named, loc, named };
+        }
+        if (!edit.before) {
+            // Text for an empty message: only possible when exactly one target is empty.
+            const empty = this.scene.messages.filter((m) => this.target.has(m.id) && !(this.sentTexts[m.id] ?? '').trim());
+            return empty.length === 1 ? { msg: empty[0], loc: at(empty[0]), named } : { msg: null, loc: null, named };
+        }
+        const hits = [];
+        this.scene.messages.forEach((m, i) => {
+            if (m === named || !this.target.has(m.id)) return;
+            const loc = at(m);
+            if (loc) hits.push({ msg: m, loc, i });
+        });
+        if (!hits.length) return { msg: null, loc: null, named };
+        // Edits come in scene order: the first place at or after the last edited message.
+        const real = hits.filter((x) => typeof x.loc !== 'string');
+        const pool = real.length ? real : hits;
+        const cursor = this.cursor ?? 0;
+        const pick = pool.find((x) => x.i >= cursor) ?? pool[0];
+        return { msg: pick.msg, loc: pick.loc, named };
+    }
 
-        const sent = this.sentTexts[msg.id] ?? '';
-        const spans = this.spans.get(msg.id) ?? [];
-        const loc = this.locate(sent, edit, spans, this.lastStart.get(msg.id) ?? 0);
-        if (loc === 'duplicate') return reject(null);
-        if (!loc) {
-            const shown = edit.before.length > 40 ? `${edit.before.slice(0, 40)}…` : edit.before;
+    add(edit) {
+        const received = () => this.received.push(edit);
+        const reject = (text, id = null) => {
+            if (text) this.warnings.push(text);
+            return { ok: false, messageId: id };
+        };
+        if (edit.before == null || edit.after == null) {
+            received();
+            return reject('形式が不完全な修正（<before> か <after> がない）を無視しました。');
+        }
+        if (edit.before === edit.after) return reject(null);
+        const shown = edit.before.length > 40 ? `${edit.before.slice(0, 40)}…` : edit.before;
+        const { msg, loc, named } = this.resolve(edit);
+        // Already applied (a continuation repeating an edit it was sent): not received again.
+        if (loc === 'duplicate') return { ok: false, messageId: msg.id, repeated: true };
+        received();
+        if (!msg) {
             return reject(edit.before
-                ? `メッセージ ${label}: 修正箇所「${shown}」が本文に見つからなかったため、この修正は反映していません。`
-                : `メッセージ ${label}: 追加位置が指定されていない修正を反映できませんでした。`);
+                ? `修正箇所「${shown}」が推敲対象のメッセージの本文に見つからなかったため、この修正は反映していません。`
+                : '追加位置が指定されていない修正を反映できませんでした。', named?.id ?? null);
         }
-        if (loc === 'overlap') {
-            const shown = edit.before.length > 40 ? `${edit.before.slice(0, 40)}…` : edit.before;
-            return reject(`メッセージ ${label}: 修正箇所「${shown}」が別の修正と重なっているため、この修正は反映していません。`);
-        }
+        const index = this.scene.messages.indexOf(msg) + 1;
+        edit.num = index;
+        const spans = this.spans.get(msg.id) ?? [];
+        if (loc === 'overlap') return reject(`メッセージ #${index}: 修正箇所「${shown}」が別の修正と重なっているため、この修正は反映していません。`, msg.id);
         spans.push({ ...loc.span, seq: this.seq++ });
         spans.sort((a, b) => a.start - b.start || a.seq - b.seq);
         this.spans.set(msg.id, spans);
         this.lastStart.set(msg.id, loc.matchStart);
+        this.cursor = index - 1;
         this.accepted.push({ messageId: msg.id, before: edit.before.trim(), after: edit.after.trim(), reason: edit.reason ?? '' });
         return { ok: true, messageId: msg.id };
     }
@@ -342,12 +408,9 @@ export class EditApplier {
      * @returns {{messageId: string, text: string}|null}
      */
     preview(edit) {
-        const msg = this.scene.messages[edit.num - 1];
-        if (!msg || !this.target.has(msg.id) || !edit.before) return null;
-        const sent = this.sentTexts[msg.id] ?? '';
-        const spans = this.spans.get(msg.id) ?? [];
-        const loc = this.locate(sent, edit, spans, this.lastStart.get(msg.id) ?? 0, !edit.afterComplete);
-        if (!loc || typeof loc === 'string') return null;
+        if (!edit.before) return null;
+        const { msg, loc } = this.resolve(edit, !edit.afterComplete);
+        if (!msg || !loc || typeof loc === 'string') return null;
         return { messageId: msg.id, text: this.build(msg.id, { ...loc.span, seq: Infinity }).text };
     }
 
@@ -461,10 +524,11 @@ export function explainNoEdits(raw) {
         if (/<(think|thinking|reasoning)>/i.test(text) && !/<\/(think|thinking|reasoning)\s*>/i.test(text)) {
             return `AIの応答（${len}）が推論（<think>）のまま終わり、修正（<edit>）が書かれませんでした。`;
         }
-        return `AIの応答（${len}）に修正（<edit id="番号">…</edit>）が一つも含まれていませんでした。プリセットの指示（文章の書式など）が優先され、指定の形式が無視された可能性があります。`;
+        return `AIの応答（${len}）に修正（<edit>…</edit>）が一つも含まれていませんでした。プリセットの指示（文章の書式など）が優先され、指定の形式が無視された可能性があります。`;
     }
     if (!/<before\s*>/i.test(text) || !/<after\s*>|<after\s*\/>/i.test(text)) {
         return `AIの応答（${len}）に <edit> が${opens}個ありましたが、<before>…</before> と <after>…</after> の形になっていませんでした。`;
     }
-    return `AIの応答（${len}）に <edit> が${opens}個ありましたが、メッセージ番号を読み取れませんでした（例: <edit id="3">）。`;
+    const sample = (text.match(/<edit\b[^>]*>/i) ?? [''])[0].slice(0, 60);
+    return `AIの応答（${len}）に <edit> が${opens}個ありましたが、修正として読み取れませんでした（書き方: ${sample}）。`;
 }

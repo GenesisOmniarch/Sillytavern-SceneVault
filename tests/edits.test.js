@@ -105,7 +105,9 @@ test('streamed text applies each block once, when it is complete', () => {
 
 test('serialized edits parse back to the same edits (resume)', () => {
     const edits = parseEdits(edit(2, '言った', '告げた', '強調') + edit(3, 'mat', '', '削除')).edits;
-    assert.deepEqual(parseEdits(serializeEdits(edits)).edits, edits);
+    // Numbers are not written back: <before> locates an edit.
+    const strip = (list) => list.map(({ before, after, reason }) => ({ before, after, reason }));
+    assert.deepEqual(strip(parseEdits(serializeEdits(edits)).edits), strip(edits));
 });
 
 test('the edit being written is previewed without being accepted', () => {
@@ -149,4 +151,49 @@ test('explainNoEdits describes the reply', () => {
     assert.match(explainNoEdits(''), /空/);
     assert.match(explainNoEdits('普通の文章です'), /含まれていません/);
     assert.match(explainNoEdits('<edit id="1">foo</edit>'), /<before>/);
+});
+
+test('message numbers in any form: id="3-1", id="[#2 名前]", full-width, extra attributes, message=', () => {
+    const raw = [
+        '<edit id="2-1"><before>x</before><after>y</after></edit>',
+        '<edit id="[#2 C]" note="a"><before>x</before><after>y</after></edit>',
+        '<edit id="２"><before>x</before><after>y</after></edit>',
+        '<edit message="3" kind="replace"><before>x</before><after>y</after></edit>',
+        '<edit id=#1><before>x</before><after>y</after></edit>',
+    ].join('\n');
+    assert.deepEqual(parseEdits(raw).edits.map((e) => e.num), [2, 2, 2, 3, 1]);
+});
+
+test('an edit without a usable number goes to the one target message holding <before>', () => {
+    const rawTexts = { a: 'hello', b: '彼女は笑った。', c: '雨が降る。' };
+    const ap = new EditApplier({ scene, rawTexts, targetIds: ['a', 'b', 'c'] });
+    const es = new EditStream(ap);
+    es.feed('<edit><before>雨が</before><after>冷たい雨が</after><reason>r</reason></edit>\n<edit id="1"><before>笑った</before><after>微笑んだ</after></edit><done/>');
+    assert.equal(ap.accepted.length, 2);
+    assert.deepEqual(ap.accepted.map((c) => c.messageId), ['c', 'b']);
+    // The numbers are corrected for a resumed request.
+    assert.deepEqual(ap.received.map((e) => e.num), [3, 2]);
+    assert.equal(ap.build('c').text, '冷たい雨が降る。');
+});
+
+test('edits without numbers: located by <before>, in scene order when the text repeats', () => {
+    const sc = { messages: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] };
+    const rawTexts = { a: '彼女は笑った。', b: '雨だった。彼女は笑った。', c: '彼女は笑った。' };
+    const ap = new EditApplier({ scene: sc, rawTexts, targetIds: ['a', 'b', 'c'] });
+    const es = new EditStream(ap);
+    es.feed('<edit><before>雨だった。</before><after>冷たい雨だった。</after></edit>'
+        + '<edit><before>笑った</before><after>微笑んだ</after></edit>'
+        + '<edit><before>笑った</before><after>微笑んだ</after></edit><done/>');
+    assert.deepEqual(ap.accepted.map((c) => c.messageId), ['b', 'b', 'c']);
+    assert.equal(ap.build('a').text, '彼女は笑った。');
+});
+
+test('a continuation that repeats the edits it was sent does not count them again', () => {
+    const sc = { messages: [{ id: 'a' }, { id: 'b' }] };
+    const rawTexts = { a: 'AAA BBB', b: 'CCC' };
+    const ap = new EditApplier({ scene: sc, rawTexts, targetIds: ['a', 'b'] });
+    new EditStream(ap).feed('<edit><before>AAA</before><after>aaa</after></edit>');
+    new EditStream(ap).feed('<edit><before>AAA</before><after>aaa</after></edit><edit><before>CCC</before><after>ccc</after></edit><done/>');
+    assert.equal(ap.received.length, 2);
+    assert.equal(ap.accepted.length, 2);
 });

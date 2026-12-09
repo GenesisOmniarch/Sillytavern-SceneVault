@@ -19,7 +19,7 @@ test('prompt marks targets and includes instruction', () => {
     assert.match(p.prompt, /<msg id="1" speaker="太郎" role="user" target="no">/);
     assert.match(p.prompt, /もっと詩的に/);
     assert.match(p.prompt, /メッセージ番号 2 のみ/);
-    assert.match(p.systemPrompt, /<edit id=/);
+    assert.match(p.systemPrompt, /<edit>/);
     assert.doesNotMatch(p.systemPrompt, /<revised/);
 });
 
