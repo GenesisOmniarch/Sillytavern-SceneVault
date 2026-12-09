@@ -346,7 +346,7 @@ export class EditApplier {
         this.spans.set(msg.id, spans);
         this.lastStart.set(msg.id, loc.matchStart);
         this.cursor = index - 1;
-        this.accepted.push({ messageId: msg.id, before: edit.before.trim(), after: edit.after.trim(), reason: edit.reason ?? '' });
+        this.accepted.push({ messageId: msg.id, before: edit.before.trim(), after: edit.after.trim(), reason: edit.reason ?? '', ...(edit.carried ? { carried: true } : {}) });
         return { ok: true, messageId: msg.id };
     }
 

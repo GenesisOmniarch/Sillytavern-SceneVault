@@ -692,6 +692,11 @@
     color: var(--sv-accent-text);
 }
 
+.sv-theme .sv-badge--warn {
+    background: color-mix(in srgb, var(--sv-warn) 22%, transparent);
+    color: var(--sv-warn);
+}
+
 /* tag input */
 .sv-theme .sv-taginput {
     display: flex;
@@ -2726,4 +2731,8 @@ body.sv-selecting #chat {
 @keyframes sv-fresh {
     from { box-shadow: 0 0 0 6px color-mix(in srgb, var(--sv-accent, #e0a040) 45%, transparent); }
     to { box-shadow: 0 0 0 0 transparent; }
+}
+
+.sv-theme .sv-ver__continue {
+    margin-top: 6px;
 }
