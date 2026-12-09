@@ -318,8 +318,8 @@ export class SceneSession {
     get pendingRun() {
         const run = this.scene.pendingRun;
         if (!run || run.baseVersionId !== this.scene.headVersionId) return null;
-        // Nothing received yet: nothing to resume.
-        if (!run.received?.length && !(run.batchIndex > 0)) return null;
+        // Nothing received yet (not even an unreadable reply): nothing to resume.
+        if (!run.received?.length && !(run.batchIndex > 0) && !run.response?.text?.trim() && !run.response?.reasoning?.trim()) return null;
         return run;
     }
 

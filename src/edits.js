@@ -19,7 +19,8 @@
 
 import { restoreRegexed } from './regex.js';
 
-const BLOCK_RE = /<edit\s+id\s*=\s*["'“”]?\s*#?(\d+)\s*["'“”]?\s*>([\s\S]*?)<\/edit\s*>/gi;
+const OPEN_RE = /<edit\s+id\s*=\s*["'“”]?\s*#?(\d+)\s*["'“”]?\s*>/gi;
+const CLOSE_RE = /<\/edit\b[^>]*>/i;
 const DONE_RE = /<done\s*\/?\s*>|<\/edits\s*>/i;
 const HEADING_RE = /^\s*\[#\d+[^\]\n]*\]\s*\n/;
 
@@ -40,6 +41,11 @@ export function visibleText(raw) {
     return text;
 }
 
+/** Reasoning tags removed but their content kept (an unclosed <think> that hid the edits). */
+function unwrappedText(raw) {
+    return String(raw ?? '').replace(/<\/?(think|thinking|reasoning)\s*>/gi, '');
+}
+
 /** Content of a tag, without the one line break that usually follows/precedes the tags. */
 function tagBody(block, tag) {
     if (new RegExp(`<${tag}\\s*/>`, 'i').test(block)) return '';
@@ -56,28 +62,66 @@ function tagBody(block, tag) {
  * @property {string} reason
  */
 
+/** End of the last closed tag of a block (the point after which the block is complete). */
+function closedEnd(block, tag) {
+    const re = new RegExp(`<\\/${tag}\\s*>|<${tag}\\s*/>`, 'gi');
+    let end = -1;
+    let m;
+    while ((m = re.exec(block))) end = m.index + m[0].length;
+    return end;
+}
+
 /**
  * Parses the complete edit blocks of a (possibly still streaming) reply.
+ *
+ * Models do not always close the blocks: `</edit>` may be missing or written
+ * as `</edit id="3">`. A block therefore counts as complete when it is closed,
+ * when the next block starts, when its <reason> is closed, or, once the reply
+ * has ended (final), when its <after> is closed.
  * @param {string} raw
+ * @param {{final?: boolean}} [opts]
  * @returns {{edits: ParsedEdit[], done: boolean, partial: boolean, tail: string}}
  *   done: the AI said it finished; partial: an edit block was cut off;
  *   tail: text after the last complete block.
  */
-export function parseEdits(raw) {
-    const text = visibleText(raw);
+export function parseEdits(raw, { final = false } = {}) {
+    let text = visibleText(raw);
+    if (final && !/<edit\b/i.test(text) && /<edit\b/i.test(String(raw ?? ''))) text = unwrappedText(raw);
+    const opens = [];
+    let m;
+    OPEN_RE.lastIndex = 0;
+    while ((m = OPEN_RE.exec(text))) opens.push({ num: Number(m[1]), start: m.index, body: m.index + m[0].length });
     const edits = [];
     let end = 0;
-    let m;
-    BLOCK_RE.lastIndex = 0;
-    while ((m = BLOCK_RE.exec(text))) {
-        const block = m[2];
+    for (let i = 0; i < opens.length; i++) {
+        const o = opens[i];
+        const next = i + 1 < opens.length ? opens[i + 1].start : text.length;
+        let block = text.slice(o.body, next);
+        let blockEnd = -1;
+        const close = CLOSE_RE.exec(block);
+        if (close) {
+            blockEnd = o.body + close.index + close[0].length;
+            block = block.slice(0, close.index);
+        } else {
+            const afterEnd = closedEnd(block, 'after');
+            const reasonEnd = closedEnd(block, 'reason');
+            if (afterEnd >= 0 && (i + 1 < opens.length || final || reasonEnd > afterEnd || DONE_RE.test(block.slice(afterEnd)))) {
+                const cut = Math.max(afterEnd, reasonEnd);
+                blockEnd = o.body + cut;
+                block = block.slice(0, cut);
+            } else if (i + 1 < opens.length) {
+                // A broken block followed by another one: reported as unusable.
+                blockEnd = next;
+            }
+        }
+        if (blockEnd < 0) break;
         let before = tagBody(block, 'before');
         let after = tagBody(block, 'after');
         if (before != null) before = before.replace(HEADING_RE, '');
         if (after != null) after = after.replace(HEADING_RE, '');
         const reason = (tagBody(block, 'reason') ?? '').trim();
-        edits.push({ num: Number(m[1]), before, after, reason });
-        end = BLOCK_RE.lastIndex;
+        edits.push({ num: o.num, before, after, reason });
+        end = blockEnd;
     }
     const tail = text.slice(end);
     const done = DONE_RE.test(tail);
@@ -375,10 +419,10 @@ export class EditStream {
      * @param {string} text the whole reply received so far
      * @returns {string[]} ids of messages changed by the new edits
      */
-    feed(text) {
-        if (text.length === this.lastLength) return [];
+    feed(text, { final = false } = {}) {
+        if (text.length === this.lastLength && !final) return [];
         this.lastLength = text.length;
-        const r = parseEdits(text);
+        const r = parseEdits(text, { final });
         this.done = r.done;
         this.partial = r.partial;
         this.tail = r.tail;
@@ -401,4 +445,26 @@ export class EditStream {
         const open = parseOpenEdit(this.tail);
         return open ? this.applier.preview(open) : null;
     }
+}
+
+/**
+ * Says why a reply yielded no edit, for the error message.
+ * @param {string} raw
+ * @returns {string}
+ */
+export function explainNoEdits(raw) {
+    const text = String(raw ?? '');
+    if (!text.trim()) return 'AIの応答が空でした。';
+    const len = `${text.length.toLocaleString()}文字`;
+    const opens = (text.match(/<edit\b/gi) ?? []).length;
+    if (!opens) {
+        if (/<(think|thinking|reasoning)>/i.test(text) && !/<\/(think|thinking|reasoning)\s*>/i.test(text)) {
+            return `AIの応答（${len}）が推論（<think>）のまま終わり、修正（<edit>）が書かれませんでした。`;
+        }
+        return `AIの応答（${len}）に修正（<edit id="番号">…</edit>）が一つも含まれていませんでした。プリセットの指示（文章の書式など）が優先され、指定の形式が無視された可能性があります。`;
+    }
+    if (!/<before\s*>/i.test(text) || !/<after\s*>|<after\s*\/>/i.test(text)) {
+        return `AIの応答（${len}）に <edit> が${opens}個ありましたが、<before>…</before> と <after>…</after> の形になっていませんでした。`;
+    }
+    return `AIの応答（${len}）に <edit> が${opens}個ありましたが、メッセージ番号を読み取れませんでした（例: <edit id="3">）。`;
 }

@@ -6,7 +6,7 @@
 import { h, icon, button, iconButton, toggleSwitch, segmented, toast, confirmDialog, openDialog, openPopover, closePopover, openMenu, checkControl } from './dom.js';
 import { computeHunks, revertHunk } from '../diff.js';
 import { buildPrompt, splitBatches, callModel, reasoningPayload, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, continuationMessages, GenerationCancelled } from '../ai.js';
-import { EditApplier, EditStream, serializeEdits } from '../edits.js';
+import { EditApplier, EditStream, explainNoEdits, parseEdits, serializeEdits } from '../edits.js';
 import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
 import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData, describeRoute, listProfiles, CONNECTION_CURRENT, PRESET_CURRENT } from '../connection.js';
 import { formatDate, formatRelative, truncate, debounce } from '../util.js';
@@ -65,6 +65,9 @@ export class EditorView {
         this.diffCache = new Map();
         this.hunkList = [];
         this.renderToken = 0;
+        this.liveDirty = new Set();
+        this.liveBusy = false;
+        this.livePending = false;
         this.abort = null;
         this.renderHistoryDebounced = debounce(() => this.renderHistory(), 400);
         this.el = this.build();
@@ -189,6 +192,9 @@ export class EditorView {
         const ref = this.state.baseRef;
         if (ref === 'original') return versions[0].id;
         if (ref === 'prev') {
+            // During (or after an interrupted) refinement: what it started from.
+            const run = this.activeRun ?? this.session.pendingRun;
+            if (this.isViewingDraft && run && this.session.getVersion(run.baseVersionId)) return run.baseVersionId;
             if (this.isViewingDraft) return this.session.previousVersionId();
             const i = this.session.getVersionIndex(this.state.viewRef);
             return versions[Math.max(0, i - 1)].id;
@@ -332,13 +338,14 @@ export class EditorView {
             }
             const n = (run.changes?.length ?? 0) + (run.batchChanges?.length ?? 0);
             this.bannerEl.hidden = false;
-            this.bannerEl.replaceChildren(
+            this.bannerEl.replaceChildren(...[
                 icon('fa-circle-pause'),
-                h('div.sv-banner__text', null, h('b', null, run.status === 'cancelled' ? '推敲を中断しました' : '推敲が途中で止まりました'), `（${n}件の修正を反映済み・未確定）`),
-                button('続きから再開', { icon: 'fa-play', size: 'sm', variant: 'primary', onClick: () => this.resumeRun() }),
-                button('ここまでで確定', { icon: 'fa-check', size: 'sm', onClick: () => this.commitPending() }),
+                h('div.sv-banner__text', null, h('b', null, run.status === 'cancelled' ? '推敲を中断しました' : '推敲が途中で止まりました'),
+                    n || run.batchIndex > 0 ? `（${n}件の修正を反映済み・未確定）` : '（応答を保存済み・本文は未変更）'),
+                button(n || run.batchIndex > 0 ? '続きから再開' : 'もう一度実行', { icon: 'fa-play', size: 'sm', variant: 'primary', onClick: () => this.resumeRun() }),
+                n || run.batchIndex > 0 ? button('ここまでで確定', { icon: 'fa-check', size: 'sm', onClick: () => this.commitPending() }) : null,
                 button('取り消す', { icon: 'fa-rotate-left', size: 'sm', onClick: () => this.discardPending() }),
-            );
+            ].filter(Boolean));
             return;
         }
         const v = this.session.getVersion(this.state.viewRef);
@@ -855,6 +862,7 @@ export class EditorView {
                 h('span', { title: '拡張機能パネルの SceneVault 設定で変更できます' },
                     online ? describeRoute({ profileId, presetSetting: this.settings.preset }) : '未接続（SillyTavernのAPI接続を確認してください）'),
                 h('button.sv-linkbtn', { type: 'button', onclick: () => this.previewRequest() }, icon('fa-eye'), '送信内容を確認'),
+                h('button.sv-linkbtn', { type: 'button', title: 'コピーしておいたAIの応答から修正を取り込みます', onclick: () => this.pasteResponse() }, icon('fa-paste'), '応答を貼り付け'),
             );
         } catch {
             this.connEl.replaceChildren();
@@ -1113,13 +1121,19 @@ export class EditorView {
             return;
         }
 
-        const run = {
+        const run = this.newRun({ targetIds, method: st.method, instruction: st.method === 'instruction' ? instruction : '' });
+        if (st.method === 'instruction') this.rememberInstruction(instruction);
+        await this.executeRun(run);
+    }
+
+    newRun({ targetIds, method, instruction, batches = null }) {
+        return {
             baseVersionId: this.scene.headVersionId,
-            method: st.method,
-            instruction: st.method === 'instruction' ? instruction : '',
+            method,
+            instruction,
             targetIds,
             // Optional splitting of very long scenes (0 = one request).
-            batches: splitBatches(targetIds, this.session.headTexts, this.batchBudget()),
+            batches: batches ?? splitBatches(targetIds, this.session.headTexts, this.batchBudget()),
             batchIndex: 0,
             received: [],
             batchChanges: [],
@@ -1133,8 +1147,133 @@ export class EditorView {
             status: 'running',
             error: '',
         };
-        if (st.method === 'instruction') this.rememberInstruction(instruction);
-        await this.executeRun(run);
+    }
+
+    /**
+     * Takes the edits out of a reply (a stored one, or one pasted by the
+     * user) and applies them to the run, as if they had just been received.
+     * @param {object} run
+     * @param {string[]} candidates texts to try (answer, reasoning)
+     * @returns {Promise<number|null>} number of new edits, null when none could be read
+     */
+    async importResponse(run, candidates) {
+        let best = null;
+        let bestText = '';
+        for (const t of candidates.filter((x) => x && x.trim())) {
+            const p = parseEdits(t, { final: true });
+            if (!best || p.edits.length > best.edits.length) {
+                best = p;
+                bestText = t;
+            }
+        }
+        if (!best?.edits.length) {
+            toast('error', explainNoEdits(candidates.find((x) => x && x.trim()) ?? ''), { title: '修正を取り出せませんでした' });
+            return null;
+        }
+        const req = await this.buildBatchRequest(run, run.batchIndex);
+        const { applier } = req;
+        const key = (e) => `${e.num}\u0000${e.before}\u0000${e.after}`;
+        const have = new Set(applier.received.map(key));
+        let added = 0;
+        for (const e of best.edits) {
+            if (have.has(key(e))) continue;
+            have.add(key(e));
+            applier.add(e);
+            added++;
+        }
+        run.received = applier.received.slice();
+        run.batchChanges = applier.accepted.slice();
+        run.batchWarnings = applier.warnings.slice();
+        for (const id of run.batches[run.batchIndex]) this.session.setDraftText(id, applier.build(id).text);
+        if (best.done && run.batchIndex === run.batches.length - 1) {
+            // The reply was complete: it becomes a version right away.
+            const built = applier.texts();
+            for (const id of run.batches[run.batchIndex]) this.session.setDraftText(id, built.texts[id]);
+            run.changes.push(...applier.accepted);
+            run.warnings.push(...applier.warnings, ...built.warnings);
+            run.received = [];
+            run.batchChanges = [];
+            run.batchWarnings = [];
+            run.batchIndex++;
+            await this.finishRun(run, true, bestText);
+            return added;
+        }
+        run.status = 'failed';
+        run.error = `応答から${added}件の修正を取り込みました（反映 ${applier.accepted.length}件）。応答が途中で終わっているため、「続きから再開」で残りを出力させるか、「ここまでで確定」を選んでください。`;
+        await this.session.setPendingRun(run);
+        return added;
+    }
+
+    /**
+     * When the reply stored with a pending run holds more edits than were
+     * applied, applies them without being asked.
+     * @returns {Promise<boolean>} whether something was taken in
+     */
+    async autoRecover() {
+        const run = this.session.pendingRun;
+        if (!run || this.state.running || !run.response) return false;
+        const texts = [run.response.text, run.response.reasoning].filter((x) => x && /<edit\b/i.test(x));
+        const found = Math.max(0, ...texts.map((t) => parseEdits(t, { final: true }).edits.length));
+        if (found <= (run.received?.length ?? 0)) return false;
+        try {
+            if (!this.isViewingDraft) await this.setView('draft');
+            const n = await this.importResponse(run, texts);
+            if (n) toast('success', `保存されていたAIの応答から${n}件の修正を自動で取り込みました。`, { title: '応答を取り込みました' });
+        } catch (err) {
+            console.error('[SceneVault] auto recovery failed', err);
+            return false;
+        }
+        await this.render();
+        return true;
+    }
+
+    /** Re-reads the reply stored with a pending run. */
+    async reimportPending() {
+        const run = this.session.pendingRun;
+        if (!run || this.state.running) return;
+        if (!this.isViewingDraft) await this.setView('draft');
+        try {
+            const n = await this.importResponse(run, [run.response?.text, run.response?.reasoning]);
+            if (n != null) toast('success', `保存されていた応答から${n}件の修正を取り込みました。`);
+        } catch (err) {
+            toast('error', `取り込みに失敗しました: ${err.message}`);
+        }
+        await this.render();
+    }
+
+    /** Applies a reply pasted by the user (e.g. copied from the raw view before a reload). */
+    async pasteResponse() {
+        if (this.state.running) return;
+        const area = h('textarea.sv-input.sv-textarea.sv-raw', { rows: 14, spellcheck: false, placeholder: '<edit id="3">\n<before>…</before>\n<after>…</after>\n<reason>…</reason>\n</edit>\n…' });
+        const text = await openDialog({
+            title: 'AIの応答を貼り付けて取り込む',
+            body: h('div.sv-rawview', null,
+                h('p.sv-small', null, '推敲の応答（<edit id="番号">…</edit> の並び）を貼り付けると、その修正を本文に反映します。メッセージ番号はこのシーンの番号です。'),
+                area),
+            width: 'min(820px, 96vw)',
+            actions: [
+                { label: 'キャンセル', value: null },
+                { label: '取り込む', variant: 'primary', icon: 'fa-file-import', onClick: (close) => close(area.value) },
+            ],
+        });
+        if (!text || !text.trim()) return;
+        closePopover();
+        try {
+            if (!this.isViewingDraft) await this.setView('draft');
+            let run = this.session.pendingRun;
+            if (!run) {
+                await this.session.flush();
+                await this.session.commitManual('推敲前の手動編集');
+                const ids = [...this.session.ids];
+                run = this.newRun({ targetIds: ids, method: this.state.method, instruction: this.state.method === 'instruction' ? this.state.instruction.trim() : '', batches: [ids] });
+                run.response = { text, reasoning: '', error: '', at: Date.now() };
+            }
+            const n = await this.importResponse(run, [text]);
+            if (n != null) toast('success', `貼り付けた応答から${n}件の修正を取り込みました。`);
+        } catch (err) {
+            toast('error', `取り込みに失敗しました: ${err.message}`);
+        }
+        await this.render();
     }
 
     /** Continues an interrupted refinement from the last edit received. */
@@ -1166,7 +1305,7 @@ export class EditorView {
         const n = (run.changes?.length ?? 0) + (run.batchChanges?.length ?? 0);
         const ok = await confirmDialog({
             title: '途中の推敲を取り消しますか？',
-            message: `反映済みの${n}件の修正を取り消し、推敲前の本文に戻します。`,
+            message: n ? `反映済みの${n}件の修正を取り消し、推敲前の本文に戻します。` : '保存してあるAIの応答を破棄します。本文は変更されていません。',
             confirmLabel: '取り消す',
             danger: true,
         });
@@ -1198,14 +1337,75 @@ export class EditorView {
         return { ...req, ids, applier };
     }
 
-    /** Re-renders at most a few times per second while edits stream in. */
-    scheduleLiveRender() {
-        if (this.liveTimer) return;
-        this.liveTimer = setTimeout(async () => {
-            this.liveTimer = null;
-            await this.render();
-            this.followLive();
-        }, 120);
+    /**
+     * Updates the view while edits stream in. Only the messages that changed
+     * are diffed and redrawn, and an update is never cancelled by the next one
+     * (a full render of a long scene would be restarted by every chunk and
+     * never get to the screen).
+     * @param {Iterable<string>} [ids] messages whose text changed
+     */
+    scheduleLiveRender(ids = []) {
+        for (const id of ids) this.liveDirty.add(id);
+        if (this.liveTimer || this.liveBusy) {
+            this.livePending = true;
+            return;
+        }
+        this.liveTimer = setTimeout(() => this.liveRefresh(), 60);
+    }
+
+    async liveRefresh() {
+        this.liveTimer = null;
+        if (this.liveBusy) {
+            this.livePending = true;
+            return;
+        }
+        this.liveBusy = true;
+        try {
+            do {
+                this.livePending = false;
+                if (!this.isViewingDraft || !this.state.diffOn || !this.baseTexts || !this.diffs || this.state.editingId) {
+                    this.liveDirty.clear();
+                    await this.render();
+                    this.followLive();
+                    continue;
+                }
+                const ids = new Set(this.liveDirty);
+                this.liveDirty.clear();
+                const overlayIds = Object.keys(this.liveOverlay ?? {});
+                for (const id of overlayIds) ids.add(id);
+                for (const id of this.lastOverlayIds ?? []) ids.add(id);
+                this.lastOverlayIds = overlayIds;
+                const view = await this.getViewTexts();
+                this.viewTexts = view;
+                let slice = performance.now();
+                for (const id of ids) {
+                    const m = this.scene.messages.find((x) => x.id === id);
+                    const card = this.cards.get(id);
+                    if (!m || !card) continue;
+                    const old = new Set((this.diffs.get(id)?.hunks ?? []).map((hk) => `${hk.kind}\u0000${hk.del}\u0000${hk.ins}`));
+                    const model = this.diffOf(this.baseTexts[id] ?? '', view[id] ?? '');
+                    this.diffs.set(id, model);
+                    this.updateCard(card, m);
+                    // The hunk that is new (just written): highlighted and followed.
+                    const fresh = model.hunks.filter((hk) => !old.has(`${hk.kind}\u0000${hk.del}\u0000${hk.ins}`));
+                    for (const hk of fresh) card.el.querySelector(`[data-hunk="${id}:${hk.index}"]`)?.classList.add('is-fresh');
+                    if (fresh.length && (id === this.liveFocus || !this.liveTarget)) this.liveTarget = { id, index: fresh.at(-1).index };
+                    if (performance.now() - slice > 30) {
+                        await new Promise((r) => setTimeout(r, 0));
+                        slice = performance.now();
+                    }
+                }
+                this.applyDiffs(this.diffs);
+                this.renderSummary();
+                this.renderNav();
+                this.followLive();
+                if (this.livePending) await new Promise((r) => setTimeout(r, 60));
+            } while (this.livePending || this.liveDirty.size);
+        } catch (err) {
+            console.error('[SceneVault] live update failed', err);
+        } finally {
+            this.liveBusy = false;
+        }
     }
 
     /**
@@ -1248,7 +1448,10 @@ export class EditorView {
         for (const [id, c] of this.cards) if (id !== this.liveFocus) c.el.classList.remove('is-live');
         if (this.followPaused) return;
         const main = card.el.closest('.sv-editor__main');
-        const target = card.el.querySelector('.sv-hunk:last-of-type') ?? card.el;
+        const t = this.liveTarget;
+        const hunks = card.el.querySelectorAll('.sv-hunk');
+        const target = (t && t.id === this.liveFocus ? card.el.querySelector(`[data-hunk="${t.id}:${t.index}"]`) : null)
+            ?? card.el.querySelector('.sv-hunk.is-fresh:last-child') ?? hunks[hunks.length - 1] ?? card.el;
         if (!main) return;
         const r = target.getBoundingClientRect();
         const m = main.getBoundingClientRect();
@@ -1343,6 +1546,7 @@ export class EditorView {
                 this.lastRequest = { ...req, messages };
                 // Edits replayed from an earlier attempt (regex output may differ slightly).
                 for (const id of applier.changedIds()) this.session.setDraftText(id, applier.build(id).text);
+                this.scheduleLiveRender(applier.changedIds());
                 tick();
 
                 const es = new EditStream(applier);
@@ -1350,7 +1554,7 @@ export class EditorView {
                 this.streamStats = stats;
                 // Edits found in the reasoning field: some proxies put the answer there.
                 const reasoningEdits = () => (es.count === 0 && !es.done && /<edit\s+id/i.test(stats.reasoningText) ? stats.reasoningText : null);
-                const sync = (text, info) => {
+                const sync = (text, info, final = false) => {
                     const now = Date.now();
                     if (info) {
                         stats.chunks++;
@@ -1363,7 +1567,7 @@ export class EditorView {
                     received = text.length;
                     this.lastReasoning = stats.reasoningText;
                     this.lastText = text;
-                    const changed = es.feed(text);
+                    const changed = es.feed(text, { final });
                     if (applier.received.length !== run.received.length) {
                         run.received = applier.received.slice();
                         run.batchChanges = applier.accepted.slice();
@@ -1371,6 +1575,7 @@ export class EditorView {
                     }
                     if (changed.length && this.scene.headVersionId !== run.baseVersionId) throw new Error('推敲中に履歴が変更されたため中止しました。');
                     for (const id of changed) this.session.setDraftText(id, applier.build(id).text);
+                    for (const id of changed) this.liveDirty.add(id);
                     if (changed.length) {
                         stats.edits = applier.accepted.length;
                         stats.firstEdit ??= now - stats.sentAt;
@@ -1436,7 +1641,15 @@ export class EditorView {
                 if (raw === stats.reasoningText && raw) {
                     run.warnings.push('接続先が修正を本文ではなく推論欄（reasoning）で返したため、推論欄の内容を使いました。');
                 }
-                sync(raw);
+                sync(raw, null, true);
+                // An answer without edits, while the reasoning field has them.
+                if (es.count === 0 && !es.done && raw !== stats.reasoningText && /<edit\s+id/i.test(stats.reasoningText)) {
+                    run.warnings.push('本文に修正が見つからなかったため、推論欄（reasoning）にあった修正を使いました。');
+                    const answer = raw;
+                    raw = stats.reasoningText;
+                    sync(raw, null, true);
+                    this.lastText = answer;
+                }
 
                 let legacy = null;
                 if (es.count === 0 && !es.done) {
@@ -1445,7 +1658,7 @@ export class EditorView {
                     if (parsed.revised.size) {
                         legacy = applyResult({ scene: this.scene, baseTexts: applier.rawTexts, promptTexts: req.promptTexts, targetIds: ids, parsed });
                     } else if (!prior) {
-                        throw Object.assign(new Error('AIの応答を解釈できませんでした（指定の形式で出力されませんでした）。'), { raw });
+                        throw Object.assign(new Error(`AIの応答を解釈できませんでした。${explainNoEdits(raw)}`), { raw });
                     }
                 }
                 if (!legacy && !es.done) {
@@ -1485,6 +1698,11 @@ export class EditorView {
             clearInterval(timer);
             clearTimeout(this.liveTimer);
             this.liveTimer = null;
+            this.liveDirty.clear();
+            this.liveTarget = null;
+            this.lastOverlayIds = null;
+            // Wait for a live update still drawing, so that it cannot overwrite the final view.
+            for (let i = 0; this.liveBusy && i < 100; i++) await new Promise((r) => setTimeout(r, 30));
             st.running = false;
             this.abort = null;
             this.activeRun = null;
@@ -1505,7 +1723,9 @@ export class EditorView {
         }
         const progress = run.received.length > 0 || run.batchIndex > 0;
         const fatal = /検証エラー|履歴が変更/.test(err.message);
-        if (progress && !fatal) {
+        // A reply was paid for even when no edit could be read: it is kept, never thrown away.
+        const replied = Boolean(String(err.raw ?? raw ?? '').trim() || String(this.lastText ?? '').trim() || String(this.lastReasoning ?? '').trim());
+        if ((progress || replied) && !fatal) {
             run.status = cancelled ? 'cancelled' : 'failed';
             run.error = message;
             this.lastRaw = err.raw ?? raw;
@@ -1518,6 +1738,10 @@ export class EditorView {
                 toast('error', `途中結果の保存に失敗しました: ${e.message}`);
             }
             const n = (run.changes?.length ?? 0) + (run.batchChanges?.length ?? 0);
+            if (!progress) {
+                toast('error', `${message}\n受信した応答は保存しました。「AIの応答を表示」で確認できます。`, { title: '修正を読み取れませんでした' });
+                return;
+            }
             toast('warning', `${cancelled ? '中断しました' : '推敲が途中で止まりました'}。ここまでの${n}件の修正は本文に反映済み（未確定）です。続きから再開できます。`, { title: cancelled ? '推敲を中断' : '推敲が途中で止まりました' });
             return;
         }
@@ -1600,26 +1824,31 @@ export class EditorView {
             return;
         }
         const n = (run.changes?.length ?? 0) + (run.batchChanges?.length ?? 0);
-        const title = run.status === 'cancelled' ? '推敲を中断しました' : '推敲が途中で止まりました';
+        const title = !n && !(run.batchIndex > 0) && !run.received?.length ? 'AIの応答から修正を読み取れませんでした' : run.status === 'cancelled' ? '推敲を中断しました' : '推敲が途中で止まりました';
         const why = run.status === 'running' ? '前回、推敲中にページが閉じられたか再読み込みされました。' : run.error;
         this.resultEl.hidden = false;
         this.resultEl.className = 'sv-result sv-result--pending';
-        this.resultEl.replaceChildren(
+        this.resultEl.replaceChildren(...[
             h('div.sv-result__title.is-warn', null, icon('fa-circle-pause'), title),
             why ? h('p.sv-small', null, why) : null,
-            h('p.sv-small', null, `受信した${n}件の修正は本文に反映済みです（まだ履歴には確定していません）。`,
-                run.batches.length > 1 ? ` ${run.batchIndex + 1}/${run.batches.length}回目の途中です。` : ''),
+            n || run.batchIndex > 0
+                ? h('p.sv-small', null, `受信した${n}件の修正は本文に反映済みです（まだ履歴には確定していません）。`,
+                    run.batches.length > 1 ? ` ${run.batchIndex + 1}/${run.batches.length}回目の途中です。` : '')
+                : h('p.sv-small', null, `受信した応答（${(run.response?.text?.length ?? 0).toLocaleString()}文字${run.response?.reasoning ? `・推論 ${run.response.reasoning.length.toLocaleString()}文字` : ''}）は保存してあります。本文はまだ変更されていません。`),
             h('div.sv-result__actions', null,
-                button('続きから再開', { size: 'sm', icon: 'fa-play', variant: 'primary', onClick: () => this.resumeRun() }),
-                button('ここまでで確定', { size: 'sm', icon: 'fa-check', onClick: () => this.commitPending() }),
+                button(n || run.batchIndex > 0 ? '続きから再開' : 'もう一度実行', { size: 'sm', icon: 'fa-play', variant: 'primary', onClick: () => this.resumeRun() }),
+                run.response?.text || run.response?.reasoning ? button('応答から修正を取り込み直す', { size: 'sm', icon: 'fa-file-import', onClick: () => this.reimportPending() }) : null,
+                n || run.batchIndex > 0 ? button('ここまでで確定', { size: 'sm', icon: 'fa-check', onClick: () => this.commitPending() }) : null,
                 button('取り消す', { size: 'sm', icon: 'fa-rotate-left', variant: 'danger', onClick: () => this.discardPending() }),
                 run.response || this.lastRaw ? button('AIの応答を表示', {
                     size: 'sm', icon: 'fa-code',
                     onClick: () => this.showRaw(run.response?.text ?? this.lastRaw, run.response?.reasoning ?? this.lastReasoning, run.response?.error ?? run.error),
                 }) : null,
             ),
-            h('p.sv-muted.sv-small', null, '再開すると、同じ内容と受信済みの修正をAIに送り、その続きだけを出力させます。'),
-        );
+            h('p.sv-muted.sv-small', null, n || run.batchIndex > 0
+                ? '再開すると、同じ内容と受信済みの修正をAIに送り、その続きだけを出力させます。'
+                : '「もう一度実行」は同じ内容を最初から送り直します。保存した応答に修正が見つかれば、シーンを開いたときに自動で取り込みます。'),
+        ].filter(Boolean));
     }
 
     /** How long a started stream may stay silent before it counts as dropped. */

@@ -2716,3 +2716,14 @@ body.sv-selecting #chat {
     background: rgba(240, 180, 74, 0.12);
     border: 1px solid rgba(240, 180, 74, 0.4);
 }
+
+/* Edit just written by a streaming refinement */
+.sv-theme .sv-editor.is-running .sv-hunk.is-fresh {
+    outline: 2px solid var(--sv-accent, #e0a040);
+    outline-offset: 1px;
+    animation: sv-fresh 1.2s ease-out;
+}
+@keyframes sv-fresh {
+    from { box-shadow: 0 0 0 6px color-mix(in srgb, var(--sv-accent, #e0a040) 45%, transparent); }
+    to { box-shadow: 0 0 0 0 transparent; }
+}

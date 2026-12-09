@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseEdits, parseOpenEdit, serializeEdits, EditApplier, EditStream, visibleText } from '../src/edits.js';
+import { parseEdits, parseOpenEdit, serializeEdits, EditApplier, EditStream, visibleText, explainNoEdits } from '../src/edits.js';
 
 const scene = { messages: [{ id: 'a', role: 'user', name: 'U' }, { id: 'b', role: 'assistant', name: 'C' }, { id: 'c', role: 'assistant', name: 'C' }] };
 const texts = { a: 'こんにちは。元気？', b: '彼女は笑った。\n「行こう」と言った。\n彼女は笑った。', c: 'The cat sat on the mat.' };
@@ -120,4 +120,33 @@ test('the edit being written is previewed without being accepted', () => {
     assert.equal(es.tentative(), null);
     assert.equal(ap.accepted.length, 1);
     assert.equal(parseOpenEdit('<edit id="3"><before>x</before><after>y</aft').after, 'y');
+});
+
+test('lenient: blocks without </edit> are accepted when the next block starts or the reason closes', () => {
+    const raw = '<edit id="1">\n<before>a</before>\n<after>b</after>\n<reason>r1</reason>\n'
+        + '<edit id="2">\n<before>c</before>\n<after>d</after>\n<reason>r2</reason>\n<done/>';
+    const r = parseEdits(raw);
+    assert.equal(r.edits.length, 2);
+    assert.deepEqual(r.edits.map((e) => [e.num, e.before, e.after, e.reason]), [[1, 'a', 'b', 'r1'], [2, 'c', 'd', 'r2']]);
+    assert.equal(r.done, true);
+});
+
+test('lenient: closing tag with attributes, and after-only block at the end of a final reply', () => {
+    const r = parseEdits('<edit id="3"><before>x</before><after>y</after></edit id="3">\n<edit id="4"><before>p</before><after>q</after>', { final: true });
+    assert.equal(r.edits.length, 2);
+    assert.equal(r.edits[1].after, 'q');
+    // Not final: the last block may still get a reason.
+    assert.equal(parseEdits('<edit id="4"><before>p</before><after>q</after>').edits.length, 0);
+});
+
+test('lenient: an unclosed <think> hiding the edits is unwrapped on the final parse', () => {
+    const raw = '<think>plan\n<edit id="1"><before>a</before><after>b</after></edit><done/>';
+    assert.equal(parseEdits(raw).edits.length, 0);
+    assert.equal(parseEdits(raw, { final: true }).edits.length, 1);
+});
+
+test('explainNoEdits describes the reply', () => {
+    assert.match(explainNoEdits(''), /空/);
+    assert.match(explainNoEdits('普通の文章です'), /含まれていません/);
+    assert.match(explainNoEdits('<edit id="1">foo</edit>'), /<before>/);
 });

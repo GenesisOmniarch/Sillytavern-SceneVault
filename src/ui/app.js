@@ -78,7 +78,9 @@ export class SceneVaultApp {
             this.root.replaceChildren(this.editor.el);
             await this.editor.render();
             if (recovered) toast('info', `前回の未確定の編集を ${'v' + recovered.number} として履歴に保存しました。`);
-            if (session.pendingRun) toast('warning', '前回の推敲が途中で止まっています。受信済みの修正は本文に反映されています。続きから再開するか、ここまでで確定・取り消しを選んでください。', { title: '途中の推敲があります' });
+            // A stored reply holding edits that were not applied (unreadable before): taken in automatically.
+            if (session.pendingRun) await this.editor.autoRecover();
+            if (session.pendingRun) toast('warning', '前回の推敲が途中で止まっています。パネルに表示される操作（再開・取り込み直し・確定・取り消し）から選んでください。', { title: '途中の推敲があります' });
         } catch (err) {
             console.error('[SceneVault] open failed', err);
             toast('error', `シーンを開けませんでした: ${err.message}`);
