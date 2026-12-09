@@ -5,7 +5,7 @@
 
 import { h, icon, button, iconButton, toggleSwitch, segmented, toast, confirmDialog, openDialog, openPopover, closePopover, openMenu, checkControl } from './dom.js';
 import { computeHunks, revertHunk } from '../diff.js';
-import { buildPrompt, splitBatches, callModel, reasoningPayload, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, continuationMessages, GenerationCancelled } from '../ai.js';
+import { buildPrompt, splitBatches, callModel, reasoningPayload, presetReasoningEffort, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, continuationMessages, GenerationCancelled } from '../ai.js';
 import { EditApplier, EditStream, explainNoEdits, parseEdits, serializeEdits } from '../edits.js';
 import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
 import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData, describeRoute, listProfiles, CONNECTION_CURRENT, PRESET_CURRENT } from '../connection.js';
@@ -1769,7 +1769,7 @@ export class EditorView {
     async onRunFailed(run, err, raw, seconds, stream) {
         const cancelled = err instanceof GenerationCancelled;
         let message = cancelled ? '推敲を中断しました。' : err.message;
-        if (!cancelled && !err.incomplete && err.name !== 'StreamStalledError' && !/一度に推敲する量|推論（思考）の量/.test(message) && (/\b524\b|timed? ?out|タイムアウト/i.test(message) || seconds >= 90)) {
+        if (!cancelled && !err.incomplete && err.name !== 'StreamStalledError' && !/一度に推敲する量|推論の強さ/.test(message) && (/\b524\b|timed? ?out|タイムアウト/i.test(message) || seconds >= 90)) {
             message += stream
                 ? `\n\n約${Math.round(seconds)}秒後に失敗しています。AIが書き始めるまでに時間がかかりすぎ、途中の中継サーバー（Cloudflare など）の約100秒の制限に掛かった可能性があります。部分修正で対象を減らすか、SceneVault の設定「一度に推敲する量」で分割してください。`
                 : `\n\n約${Math.round(seconds)}秒後に失敗しています。ストリーミングなしの長い応答が、途中の中継サーバー（Cloudflare など）の約100秒の制限でタイムアウトした可能性があります。SceneVault の設定で「ストリーミング」をオンにしてください。`;
@@ -1944,11 +1944,13 @@ export class EditorView {
         // A named preset (not the live one) contributes its sampling settings too.
         const presetData = !profileId && this.settings.preset && this.settings.preset !== PRESET_CURRENT ? preset?.data ?? null : null;
         // Optional: how much the model should think for refinement.
-        const effort = usesChatCompletion ? String(this.settings.reasoningEffort || '') : '';
+        // The preset's "Reasoning Effort" (SillyTavern does not send it to Custom endpoints itself).
+        const presetEffort = usesChatCompletion ? (preset?.data?.reasoning_effort ?? ctx.chatCompletionSettings?.reasoning_effort ?? '') : '';
+        const effort = presetReasoningEffort(presetEffort);
         const source = profileId ? (listProfiles().find((p) => p.id === profileId)?.api || '') : (ctx.chatCompletionSettings?.chat_completion_source || '');
         const includeBody = preset?.data?.custom_include_body ?? ctx.chatCompletionSettings?.custom_include_body ?? '';
         const extraPayload = await reasoningPayload(effort, { source, includeBody });
-        return { messages, profileId, stream, presetData, responseLength, presetName: preset?.name ?? null, promptTexts: regex.texts, regexChanged: regex.changedIds.length, extraPayload, reasoningEffort: effort, source };
+        return { messages, profileId, stream, presetData, responseLength, presetName: preset?.name ?? null, promptTexts: regex.texts, regexChanged: regex.changedIds.length, extraPayload, reasoningEffort: effort, presetEffort, source };
     }
 
     /** Shows the messages that would be sent for the current settings. */
@@ -1975,7 +1977,8 @@ export class EditorView {
                     !run && batches.length > 1 ? `${batches.length}回に分けて送信します（以下は1回目） · ` : '',
                     `${req.messages.length}件のメッセージ · 約${total.toLocaleString()}文字 · ${req.stream ? 'ストリーミング' : '一括受信'}`,
                     ` · 正規表現 ${this.settings.applyRegex === false ? 'オフ' : `適用（${req.regexChanged}件のメッセージに作用）`}`,
-                    req.presetName ? ` · プリセット「${req.presetName}」` : ' · プリセットなし'),
+                    req.presetName ? ` · プリセット「${req.presetName}」` : ' · プリセットなし',
+                    req.presetEffort ? ` · 推論の強さ（プリセット）: ${req.presetEffort}${req.source === 'custom' && req.reasoningEffort ? ` → reasoning_effort: ${req.reasoningEffort} を送信` : ''}` : ''),
                 ...req.messages.map((m) => h('details.sv-preview-req__msg', null,
                     h('summary', null, h('span.sv-badge', null, m.role), ` ${truncate(m.content.replace(/\s+/g, ' '), 80)}`),
                     h('pre.sv-preview-req__text', null, m.content))),
@@ -2094,7 +2097,7 @@ export class EditorView {
             `batch: ${this.batchBudget() || 'none'} chars / scene format: ${this.settings.sceneFormat || 'history'} / regex: ${this.settings.applyRegex === false ? 'off' : `on (${req.regexChanged ?? 0} msgs changed)`} / stream: ${req.stream ? 'on' : 'off'} / response length: ${req.responseLength ?? 'preset'} / notify extensions: ${this.settings.notifyExtensions ? 'on' : 'off'}`,
             `messages: ${(req.messages ?? []).map((m) => `${m.role}(${m.content.length})`).join(' → ')}`,
             `error: ${r.message}`,
-            `reasoning effort: ${req.reasoningEffort || 'endpoint default'}${req.extraPayload && Object.keys(req.extraPayload).length ? ` (${Object.keys(req.extraPayload).join(', ')})` : ''}`,
+            `reasoning effort: preset ${req.presetEffort || '-'} → ${req.reasoningEffort || 'not sent'}${req.extraPayload && Object.keys(req.extraPayload).length ? ` (${Object.keys(req.extraPayload).join(', ')})` : ''}`,
             `stream timeline: ${this.streamSummary() || '(none)'}`,
             `reasoning: ${(this.lastReasoning ?? '').length} chars / contains <edit>: ${/<edit\s+id/i.test(this.lastReasoning ?? '') ? 'yes' : 'no'}`,
             `AI response head: ${truncate(String(r.raw ?? '').replace(/\s+/g, ' '), 300) || '(none)'}`,

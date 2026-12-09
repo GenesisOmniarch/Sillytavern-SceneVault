@@ -195,18 +195,28 @@ export class GenerationCancelled extends Error {
 }
 
 /**
- * Request fields that ask the model to think less (or more) for this request.
+ * The preset's "Reasoning Effort" as the value an OpenAI-compatible endpoint
+ * takes ('' for Auto: nothing is sent).
+ * @param {string|undefined} value  SillyTavern's setting (auto, min, low, medium, high, max)
+ */
+export function presetReasoningEffort(value) {
+    const map = { min: 'minimal', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', max: 'high' };
+    return map[String(value ?? '').toLowerCase()] ?? '';
+}
+
+/**
+ * Request fields that carry the preset's reasoning effort.
  *
- * SillyTavern forwards `reasoning_effort` itself for most sources, but not to a
- * "Custom (OpenAI-compatible)" endpoint; there it is sent through the
- * endpoint's additional body parameters, kept together with the user's own.
+ * SillyTavern forwards the preset's `reasoning_effort` itself for most sources,
+ * but not to a "Custom (OpenAI-compatible)" endpoint; there it is sent through
+ * the endpoint's additional body parameters, kept together with the user's own.
  * @param {string} effort  '' = send nothing (the endpoint's default)
  * @param {{source: string, includeBody?: string}} p
  * @returns {Promise<object>} fields to merge into the request payload
  */
 export async function reasoningPayload(effort, { source, includeBody = '' }) {
-    if (!effort) return {};
-    if (source !== 'custom') return { reasoning_effort: effort };
+    // Other sources: SillyTavern sends the preset's reasoning effort itself.
+    if (!effort || source !== 'custom') return {};
     let base = {};
     if (includeBody.trim()) {
         try {
@@ -343,7 +353,7 @@ const HTTP_HINTS = {
     503: '接続先が利用できません（混雑・メンテナンス中）',
     504: '接続先がタイムアウトしました',
     522: '接続先に接続できませんでした（Cloudflare 522）',
-    524: '接続先が約100秒以内に応答を始めずタイムアウトしました（Cloudflare 524）。AIが書き始める前の推論（思考）に時間がかかっている可能性が高いです。SceneVault の設定「推敲時のAIの推論（思考）の量」を「少なめ」にするか、部分修正で対象を減らしてください',
+    524: '接続先が約100秒以内に応答を始めずタイムアウトしました（Cloudflare 524）。AIが書き始める前の推論（思考）に時間がかかっている可能性が高いです。プリセットの「推論の強さ」を下げるか、部分修正で対象を減らしてください',
 };
 const STATUS_TEXT = { 'Bad Request': 400, Unauthorized: 401, Forbidden: 403, 'Not Found': 404, 'Request Timeout': 408, 'Payload Too Large': 413, 'Too Many Requests': 429, 'Internal Server Error': 500, 'Bad Gateway': 502, 'Service Unavailable': 503, 'Gateway Timeout': 504 };
 

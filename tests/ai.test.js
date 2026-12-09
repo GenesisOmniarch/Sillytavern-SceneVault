@@ -112,3 +112,13 @@ test('targets are split into batches of about the given size, in order', async (
     assert.deepEqual(splitBatches(['a', 'b'], texts, 0), [['a', 'b']]);
     assert.deepEqual(splitBatches([], texts, 4000), []);
 });
+
+test('preset reasoning effort: SillyTavern values → endpoint values; only Custom gets it from SceneVault', async () => {
+    const { presetReasoningEffort, reasoningPayload } = await import('../src/ai.js');
+    assert.equal(presetReasoningEffort('min'), 'minimal');
+    assert.equal(presetReasoningEffort('auto'), '');
+    assert.equal(presetReasoningEffort(undefined), '');
+    assert.equal(presetReasoningEffort('max'), 'high');
+    assert.deepEqual(await reasoningPayload('minimal', { source: 'openrouter' }), {});
+    assert.deepEqual(await reasoningPayload('', { source: 'custom' }), {});
+});
