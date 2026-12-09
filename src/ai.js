@@ -386,6 +386,28 @@ function samplingOnly(preset) {
     return out;
 }
 
+/** Request fields built from SillyTavern's current (live) settings that a profile's saved preset would otherwise set. */
+const LIVE_PAYLOAD_KEYS = ['temperature', 'frequency_penalty', 'presence_penalty', 'top_p', 'top_k', 'top_a', 'min_p', 'repetition_penalty', 'seed', 'reasoning_effort', 'include_reasoning', 'verbosity', 'custom_include_body', 'custom_exclude_body', 'custom_include_headers'];
+
+/**
+ * The sampling part of the payload a normal chat would send now, from the
+ * live settings (unsaved preset edits included).
+ */
+async function livePresetPayload(ctx) {
+    const ccs = ctx.ChatCompletionService;
+    if (typeof ccs?.presetToGeneratePayload !== 'function') return {};
+    try {
+        const model = typeof ctx.getChatCompletionModel === 'function' ? ctx.getChatCompletionModel(ctx.chatCompletionSettings) : undefined;
+        const p = await ccs.presetToGeneratePayload({}, {}, { messages: [], model });
+        const out = {};
+        for (const k of LIVE_PAYLOAD_KEYS) if (p?.[k] !== undefined) out[k] = p[k];
+        return out;
+    } catch (err) {
+        console.warn('[SceneVault] could not read the live preset settings', err);
+        return {};
+    }
+}
+
 /** Whether ST's own streaming setting is on for Chat Completion. */
 export function streamingDefault() {
     try {
@@ -413,7 +435,7 @@ export function streamingDefault() {
  * @param {(text: string, info: {reasoning: number}) => void} [p.onProgress]
  * @param {number} [p.stallMs]  stream: fail when no data arrives for this long
  */
-export async function callModel({ messages, responseLength, signal, profileId = null, stream = false, presetData = null, notifyExtensions = false, onProgress, stallMs = 0, extraPayload = {} }) {
+export async function callModel({ messages, responseLength, signal, profileId = null, stream = false, presetData = null, livePreset = false, notifyExtensions = false, onProgress, stallMs = 0, extraPayload = {} }) {
     const ctx = globalThis.SillyTavern?.getContext?.();
     if (!ctx) throw new Error('SillyTavern のコンテキストが取得できません');
     const length = responseLength && responseLength > 0 ? responseLength : null;
@@ -428,7 +450,9 @@ export async function callModel({ messages, responseLength, signal, profileId = 
         const svc = ctx.ConnectionManagerRequestService;
         if (!svc?.sendRequest) throw new Error('接続プロファイルを使うには Connection Manager 拡張機能が必要です。');
         try {
-            const result = await svc.sendRequest(profileId, messages, length ?? undefined, { stream, signal, extractData: stream, includePreset: true }, { ...extraPayload });
+            // The profile's preset is open in SillyTavern: its current settings win over the saved file.
+            const live = livePreset ? await livePresetPayload(ctx) : {};
+            const result = await svc.sendRequest(profileId, messages, length ?? undefined, { stream, signal, extractData: stream, includePreset: true }, { ...live, ...extraPayload });
             return await readStream(result, signal, onProgress, stallMs);
         } catch (err) {
             throw wrap(err);

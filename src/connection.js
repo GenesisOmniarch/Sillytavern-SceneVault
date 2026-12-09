@@ -58,7 +58,7 @@ function currentPresetName() {
 
 /**
  * Resolves which preset's prompts to use.
- * @returns {{name: string, data: any}|null}
+ * @returns {{name: string, data: any, live?: boolean}|null}  live: SillyTavern's current settings
  */
 export function resolvePreset(presetSetting, profileId) {
     if (presetSetting === PRESET_NONE) return null;
@@ -70,9 +70,12 @@ export function resolvePreset(presetSetting, profileId) {
         if (profile?.preset) name = profile.preset;
         else {
             // Live settings include unsaved edits of the active preset.
-            return { name: currentPresetName() || '現在の設定', data: c?.chatCompletionSettings ?? null };
+            return { name: currentPresetName() || '現在の設定', data: c?.chatCompletionSettings ?? null, live: true };
         }
     }
+    // The preset open in SillyTavern now: its live settings, so that edits not
+    // saved to the preset file yet (prompt toggles, texts, sampling) are used too.
+    if (name === currentPresetName() && c?.chatCompletionSettings) return { name, data: c.chatCompletionSettings, live: true };
     const data = pm?.getCompletionPresetByName?.(name);
     if (!data) throw new Error(`プリセット「${name}」が見つかりません。SceneVault の設定を確認してください。`);
     return { name, data };

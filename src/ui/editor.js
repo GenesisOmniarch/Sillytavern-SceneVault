@@ -1612,7 +1612,18 @@ export class EditorView {
                 batchStarted = Date.now();
                 // One request; on a cut-off reply (length limit, dropped connection) the
                 // continuation is requested automatically as long as each reply brings new edits.
-                const requestOnce = async () => {
+                const requestOnce = async (cont) => {
+                    if (cont > 0) {
+                        // An automatic continuation is built again from the current settings
+                        // (preset edits made meanwhile are used); the received edits stay as they are.
+                        try {
+                            const fresh = await this.buildRequest({ targetIds: ids, instruction: run.instruction, baseTexts: applier.rawTexts, method: run.method });
+                            for (const k of ['messages', 'profileId', 'stream', 'presetData', 'livePreset', 'presetLive', 'responseLength', 'presetName', 'extraPayload', 'reasoningEffort', 'presetEffort', 'source']) req[k] = fresh[k];
+                            this.currentProfileId = req.profileId;
+                        } catch (err) {
+                            console.warn('[SceneVault] could not rebuild the request; the previous one is used', err);
+                        }
+                    }
                     // A resumed request repeats the same prompt, then the edits already received.
                     const prior = run.received.length;
                     const messages = prior ? [...req.messages, ...continuationMessages(serializeEdits(run.received))] : req.messages;
@@ -1684,7 +1695,7 @@ export class EditorView {
                         try {
                             raw = await callModel({
                                 messages, responseLength: req.responseLength, signal: this.abort.signal, profileId: req.profileId,
-                                stream: req.stream, presetData: req.presetData, extraPayload: req.extraPayload,
+                                stream: req.stream, presetData: req.presetData, livePreset: req.livePreset, extraPayload: req.extraPayload,
                                 notifyExtensions: Boolean(this.settings.notifyExtensions),
                                 onProgress: sync,
                                 stallMs: this.stallMs(),
@@ -1746,7 +1757,7 @@ export class EditorView {
                 for (let cont = 0; ; cont++) {
                     const before = applier.received.length;
                     try {
-                        legacy = await requestOnce();
+                        legacy = await requestOnce(cont);
                         break;
                     } catch (err) {
                         const gained = applier.received.length > before;
@@ -2016,7 +2027,7 @@ export class EditorView {
         const streamSetting = this.settings.stream || 'auto';
         const stream = usesChatCompletion && (streamSetting === 'on' || (streamSetting === 'auto' && streamingDefault()));
         // A named preset (not the live one) contributes its sampling settings too.
-        const presetData = !profileId && this.settings.preset && this.settings.preset !== PRESET_CURRENT ? preset?.data ?? null : null;
+        const presetData = !profileId && !preset?.live && this.settings.preset && this.settings.preset !== PRESET_CURRENT ? preset?.data ?? null : null;
         // Optional: how much the model should think for refinement.
         // The preset's "Reasoning Effort" (SillyTavern does not send it to Custom endpoints itself).
         const presetEffort = usesChatCompletion ? (preset?.data?.reasoning_effort ?? ctx.chatCompletionSettings?.reasoning_effort ?? '') : '';
@@ -2024,7 +2035,7 @@ export class EditorView {
         const source = profileId ? (listProfiles().find((p) => p.id === profileId)?.api || '') : (ctx.chatCompletionSettings?.chat_completion_source || '');
         const includeBody = preset?.data?.custom_include_body ?? ctx.chatCompletionSettings?.custom_include_body ?? '';
         const extraPayload = await reasoningPayload(effort, { source, includeBody });
-        return { messages, profileId, stream, presetData, responseLength, presetName: preset?.name ?? null, promptTexts: regex.texts, regexChanged: regex.changedIds.length, extraPayload, reasoningEffort: effort, presetEffort, source };
+        return { messages, profileId, stream, presetData, responseLength, presetName: preset?.name ?? null, promptTexts: regex.texts, regexChanged: regex.changedIds.length, extraPayload, reasoningEffort: effort, presetEffort, source, presetLive: Boolean(preset?.live), livePreset: Boolean(preset?.live) && (!profileId || source === ctx.chatCompletionSettings?.chat_completion_source) };
     }
 
     /** Shows the messages that would be sent for the current settings. */
@@ -2051,7 +2062,7 @@ export class EditorView {
                     !run && batches.length > 1 ? `${batches.length}回に分けて送信します（以下は1回目） · ` : '',
                     `${req.messages.length}件のメッセージ · 約${total.toLocaleString()}文字 · ${req.stream ? 'ストリーミング' : '一括受信'}`,
                     ` · 正規表現 ${this.settings.applyRegex === false ? 'オフ' : `適用（${req.regexChanged}件のメッセージに作用）`}`,
-                    req.presetName ? ` · プリセット「${req.presetName}」` : ' · プリセットなし',
+                    req.presetName ? ` · プリセット「${req.presetName}」${req.presetLive ? '（SillyTavern で開いている現在の内容）' : '（保存済みの内容）'}` : ' · プリセットなし',
                     req.presetEffort ? ` · 推論の強さ（プリセット）: ${req.presetEffort}${req.source === 'custom' && req.reasoningEffort ? ` → reasoning_effort: ${req.reasoningEffort} を送信` : ''}` : ''),
                 ...req.messages.map((m) => h('details.sv-preview-req__msg', null,
                     h('summary', null, h('span.sv-badge', null, m.role), ` ${truncate(m.content.replace(/\s+/g, ' '), 80)}`),
