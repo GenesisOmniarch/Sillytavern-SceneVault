@@ -239,6 +239,8 @@ export class SceneSession {
             head: this.scene.headVersionId,
             draft: this.scene.draft,
         });
+        snapshot.pending = this.scene.pendingRun;
+        delete this.scene.pendingRun;
         this.scene.versions.push(version);
         this.scene.headVersionId = id;
         this.scene.draft = { texts: { ...texts }, updatedAt: Date.now() };
@@ -255,6 +257,7 @@ export class SceneSession {
             this.scene.versions = snapshot.versions;
             this.scene.headVersionId = snapshot.head;
             this.scene.draft = snapshot.draft;
+            if (snapshot.pending) this.scene.pendingRun = snapshot.pending;
             this.headTexts = prevHead;
             this.setSaveState('error', err);
             throw err;
@@ -264,7 +267,8 @@ export class SceneSession {
 
     /** Commits pending manual edits (if any) as a "manual" version. */
     async commitManual(note = '') {
-        if (!this.isDirty()) return null;
+        // The draft of an unfinished refinement holds AI edits, not manual ones.
+        if (!this.isDirty() || this.pendingRun) return null;
         const changed = changedMessageIds(this.headTexts, this.draft, this.ids);
         return this.addVersion({ ...this.draft }, {
             type: 'manual',
@@ -304,6 +308,33 @@ export class SceneSession {
             note: info?.note ?? '変更箇所を個別に復元',
             hunk: info ?? null,
         });
+    }
+
+    /**
+     * A refinement that stopped before it finished (stream failure, cancel,
+     * crash). Its edits are already in the draft; it can be resumed, kept or
+     * discarded. Only valid while the head is still the version it started from.
+     */
+    get pendingRun() {
+        const run = this.scene.pendingRun;
+        if (!run || run.baseVersionId !== this.scene.headVersionId) return null;
+        // Nothing received yet: nothing to resume.
+        if (!run.received?.length && !(run.batchIndex > 0)) return null;
+        return run;
+    }
+
+    /** Stores (or clears) the pending refinement. */
+    async setPendingRun(run, { save = true } = {}) {
+        if (run) this.scene.pendingRun = run;
+        else delete this.scene.pendingRun;
+        if (save) await this.persist();
+    }
+
+    /** Puts the draft back to the head version (discards unsaved changes). */
+    async resetDraft() {
+        this.scene.draft = { texts: { ...this.headTexts }, updatedAt: Date.now() };
+        delete this.scene.pendingRun;
+        await this.persist();
     }
 
     /** Previous version relative to the text currently shown as "current". */

@@ -1,0 +1,109 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseEdits, serializeEdits, EditApplier, EditStream, visibleText } from '../src/edits.js';
+
+const scene = { messages: [{ id: 'a', role: 'user', name: 'U' }, { id: 'b', role: 'assistant', name: 'C' }, { id: 'c', role: 'assistant', name: 'C' }] };
+const texts = { a: 'こんにちは。元気？', b: '彼女は笑った。\n「行こう」と言った。\n彼女は笑った。', c: 'The cat sat on the mat.' };
+const edit = (num, before, after, reason = 'r') => `<edit id="${num}">\n<before>${before}</before>\n<after>${after}</after>\n<reason>${reason}</reason>\n</edit>\n`;
+
+test('parses complete blocks, done and partial state', () => {
+    const raw = `${edit(2, '笑った', '微笑んだ', '柔らかく')}${edit(3, 'sat', 'lay')}<edit id="2">\n<before>言っ`;
+    const r = parseEdits(raw);
+    assert.equal(r.edits.length, 2);
+    assert.deepEqual(r.edits[0], { num: 2, before: '笑った', after: '微笑んだ', reason: '柔らかく' });
+    assert.equal(r.partial, true);
+    assert.equal(r.done, false);
+    const r2 = parseEdits(`${edit(2, 'a', 'b')}<done/>`);
+    assert.equal(r2.done, true);
+    assert.equal(r2.partial, false);
+});
+
+test('reasoning blocks are ignored, an unclosed one hides the rest', () => {
+    assert.equal(parseEdits(`<think>${edit(2, 'x', 'y')}</think>${edit(3, 'sat', 'lay')}`).edits.length, 1);
+    assert.equal(visibleText(`${edit(3, 'sat', 'lay')}<think>still ${edit(2, 'x', 'y')}`).includes('<edit id="2"'), false);
+});
+
+test('empty after / self-closing after means delete; heading lines are stripped', () => {
+    const r = parseEdits('<edit id="2"><before>[#2 C]\n「行こう」と言った。\n</before><after/><reason>冗長</reason></edit>');
+    assert.equal(r.edits[0].before, '「行こう」と言った。');
+    assert.equal(r.edits[0].after, '');
+});
+
+test('applies replacements, insertions and deletions in order', () => {
+    const ap = new EditApplier({ scene, rawTexts: texts, targetIds: ['a', 'b', 'c'] });
+    for (const e of parseEdits(edit(2, '彼女は笑った。', '彼女はふわりと笑った。') + edit(2, '「行こう」と言った。\n', '') + edit(2, '彼女は笑った。', '彼女はまた笑った。') + edit(3, 'sat on', 'lay on')).edits) ap.add(e);
+    const { texts: out } = ap.texts();
+    assert.equal(out.b, '彼女はふわりと笑った。\n彼女はまた笑った。');
+    assert.equal(out.c, 'The cat lay on the mat.');
+    assert.equal(out.a, texts.a);
+    assert.equal(ap.accepted.length, 4);
+});
+
+test('repeated before text picks the next occurrence after the previous edit', () => {
+    const ap = new EditApplier({ scene, rawTexts: texts, targetIds: ['b'] });
+    ap.add({ num: 2, before: '「行こう」と言った。', after: '「行こう」と告げた。', reason: '' });
+    ap.add({ num: 2, before: '彼女は笑った。', after: '彼女は泣いた。', reason: '' });
+    assert.equal(ap.texts().texts.b, '彼女は笑った。\n「行こう」と告げた。\n彼女は泣いた。');
+});
+
+test('insertion: the anchor is kept and only the added text is inserted', () => {
+    const ap = new EditApplier({ scene, rawTexts: texts, targetIds: ['a'] });
+    assert.equal(ap.add({ num: 1, before: 'こんにちは。', after: 'こんにちは。久しぶり。', reason: '' }).ok, true);
+    assert.equal(ap.texts().texts.a, 'こんにちは。久しぶり。元気？');
+});
+
+test('tolerates differences in spaces, line breaks and width', () => {
+    const ap = new EditApplier({ scene, rawTexts: texts, targetIds: ['b', 'c'] });
+    assert.equal(ap.add({ num: 2, before: '笑った。「行こう」', after: '笑った。「行こうよ」', reason: '' }).ok, true);
+    assert.equal(ap.add({ num: 3, before: 'ＴＨＥ  CAT', after: 'A cat', reason: '' }).ok, true);
+    const out = ap.texts().texts;
+    assert.equal(out.b, '彼女は笑った。\n「行こうよ」と言った。\n彼女は笑った。');
+    assert.equal(out.c, 'A cat sat on the mat.');
+});
+
+test('rejects edits outside the targets, unknown text and overlaps, with warnings', () => {
+    const ap = new EditApplier({ scene, rawTexts: texts, targetIds: ['b'] });
+    assert.equal(ap.add({ num: 1, before: 'こんにちは', after: 'やあ', reason: '' }).ok, false);
+    assert.equal(ap.add({ num: 2, before: '存在しない文', after: 'x', reason: '' }).ok, false);
+    assert.equal(ap.add({ num: 9, before: 'a', after: 'b', reason: '' }).ok, false);
+    assert.equal(ap.add({ num: 2, before: '「行こう」と言った。', after: '「行くぞ」と言った。', reason: '' }).ok, true);
+    assert.equal(ap.add({ num: 2, before: '「行こう」', after: '「来い」', reason: '' }).ok, false);
+    assert.equal(ap.warnings.length, 4);
+    const out = ap.texts().texts;
+    assert.equal(out.a, texts.a);
+    assert.equal(out.b, '彼女は笑った。\n「行くぞ」と言った。\n彼女は笑った。');
+});
+
+test('an edit repeated after a resume is ignored silently', () => {
+    const ap = new EditApplier({ scene, rawTexts: texts, targetIds: ['c'] });
+    ap.add({ num: 3, before: 'sat', after: 'lay', reason: '' });
+    assert.equal(ap.add({ num: 3, before: 'sat', after: 'lay', reason: '' }).ok, false);
+    assert.equal(ap.warnings.length, 0);
+    assert.equal(ap.texts().texts.c, 'The cat lay on the mat.');
+});
+
+test('regex-hidden parts are restored around the edited text', () => {
+    const raw = { ...texts, b: '<st>HP</st>\n彼女は笑った。\n<st>MP</st>\n「行こう」と言った。' };
+    const sent = { ...raw, b: '彼女は笑った。\n「行こう」と言った。' };
+    const ap = new EditApplier({ scene, rawTexts: raw, sentTexts: sent, targetIds: ['b'] });
+    ap.add({ num: 2, before: '笑った', after: '微笑んだ', reason: '' });
+    ap.add({ num: 2, before: '言った', after: '告げた', reason: '' });
+    assert.equal(ap.texts().texts.b, '<st>HP</st>\n彼女は微笑んだ。\n<st>MP</st>\n「行こう」と告げた。');
+});
+
+test('streamed text applies each block once, when it is complete', () => {
+    const ap = new EditApplier({ scene, rawTexts: texts, targetIds: ['b', 'c'] });
+    const es = new EditStream(ap);
+    const full = `${edit(2, '言った', '告げた')}${edit(3, 'mat', 'rug')}<done/>`;
+    const seen = [];
+    for (let i = 1; i <= full.length; i += 7) seen.push(...es.feed(full.slice(0, i)));
+    seen.push(...es.feed(full));
+    assert.deepEqual(seen, ['b', 'c']);
+    assert.equal(es.done, true);
+    assert.equal(ap.accepted.length, 2);
+});
+
+test('serialized edits parse back to the same edits (resume)', () => {
+    const edits = parseEdits(edit(2, '言った', '告げた', '強調') + edit(3, 'mat', '', '削除')).edits;
+    assert.deepEqual(parseEdits(serializeEdits(edits)).edits, edits);
+});

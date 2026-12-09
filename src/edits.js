@@ -1,0 +1,348 @@
+/**
+ * SceneVault — edit-only refinement output.
+ *
+ * The AI does not rewrite whole messages. It answers with a list of edits
+ *
+ *   <edit id="3">
+ *   <before>text copied verbatim from message #3</before>
+ *   <after>replacement (empty = delete)</after>
+ *   <reason>why</reason>
+ *   </edit>
+ *   …
+ *   <done/>
+ *
+ * so the output costs only as much as the changes themselves. Edits are
+ * parsed while the reply is still streaming and applied one by one; the
+ * completed blocks are what a resumed request sends back to the AI so that it
+ * can continue after an interrupted stream.
+ */
+
+import { restoreRegexed } from './regex.js';
+
+const BLOCK_RE = /<edit\s+id\s*=\s*["'“”]?\s*#?(\d+)\s*["'“”]?\s*>([\s\S]*?)<\/edit\s*>/gi;
+const DONE_RE = /<done\s*\/?\s*>|<\/edits\s*>/i;
+const HEADING_RE = /^\s*\[#\d+[^\]\n]*\]\s*\n/;
+
+/**
+ * Removes reasoning blocks. An unclosed reasoning block (still streaming)
+ * hides everything after it.
+ */
+export function visibleText(raw) {
+    let text = String(raw ?? '').replace(/<(think|thinking|reasoning)>[\s\S]*?<\/\1\s*>/gi, '');
+    const open = text.search(/<(think|thinking|reasoning)>/i);
+    if (open >= 0) text = text.slice(0, open);
+    // Reasoning without the opening tag ("…</think>" at the start).
+    const close = text.search(/<\/(think|thinking|reasoning)\s*>/i);
+    if (close >= 0) {
+        const firstEdit = text.search(/<edit\b/i);
+        if (firstEdit < 0 || close < firstEdit) text = text.slice(text.indexOf('>', close) + 1);
+    }
+    return text;
+}
+
+/** Content of a tag, without the one line break that usually follows/precedes the tags. */
+function tagBody(block, tag) {
+    if (new RegExp(`<${tag}\\s*/>`, 'i').test(block)) return '';
+    const m = block.match(new RegExp(`<${tag}\\s*>([\\s\\S]*?)<\\/${tag}\\s*>`, 'i'));
+    if (!m) return null;
+    return m[1].replace(/^[ \t]*\r?\n/, '').replace(/\r?\n[ \t]*$/, '');
+}
+
+/**
+ * @typedef {Object} ParsedEdit
+ * @property {number} num      message number (1-based)
+ * @property {string|null} before
+ * @property {string|null} after
+ * @property {string} reason
+ */
+
+/**
+ * Parses the complete edit blocks of a (possibly still streaming) reply.
+ * @param {string} raw
+ * @returns {{edits: ParsedEdit[], done: boolean, partial: boolean, tail: string}}
+ *   done: the AI said it finished; partial: an edit block was cut off;
+ *   tail: text after the last complete block.
+ */
+export function parseEdits(raw) {
+    const text = visibleText(raw);
+    const edits = [];
+    let end = 0;
+    let m;
+    BLOCK_RE.lastIndex = 0;
+    while ((m = BLOCK_RE.exec(text))) {
+        const block = m[2];
+        let before = tagBody(block, 'before');
+        let after = tagBody(block, 'after');
+        if (before != null) before = before.replace(HEADING_RE, '');
+        if (after != null) after = after.replace(HEADING_RE, '');
+        const reason = (tagBody(block, 'reason') ?? '').trim();
+        edits.push({ num: Number(m[1]), before, after, reason });
+        end = BLOCK_RE.lastIndex;
+    }
+    const tail = text.slice(end);
+    const done = DONE_RE.test(tail);
+    const partial = !done && /<edit\b/i.test(tail);
+    return { edits, done, partial, tail };
+}
+
+/** Writes edits back in the canonical format (used to resume a reply). */
+export function serializeEdits(edits) {
+    return edits.map((e) => [
+        `<edit id="${e.num}">`,
+        `<before>${e.before ?? ''}</before>`,
+        `<after>${e.after ?? ''}</after>`,
+        `<reason>${e.reason ?? ''}</reason>`,
+        '</edit>',
+    ].join('\n')).join('\n');
+}
+
+/* ------------------------------------------------------------------------ */
+/* Locating and applying edits                                               */
+/* ------------------------------------------------------------------------ */
+
+const isHigh = (s, i) => {
+    const c = s.charCodeAt(i);
+    return c >= 0xd800 && c <= 0xdbff;
+};
+
+/** Length of the common prefix / suffix, never splitting a surrogate pair. */
+function commonEdges(a, b) {
+    const max = Math.min(a.length, b.length);
+    let p = 0;
+    while (p < max && a[p] === b[p]) p++;
+    if (p > 0 && p < max && isHigh(a, p - 1)) p--;
+    let s = 0;
+    while (s < max - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+    if (s > 0 && s < max - p && isHigh(a, a.length - s - 1)) s--;
+    return [p, s];
+}
+
+/** One character as compared by the tolerant match (width / case folded). */
+function fold(ch) {
+    const n = ch.normalize('NFKC');
+    return (n.length === 1 ? n : ch).toLowerCase();
+}
+
+/**
+ * Non-space characters of a text with their positions, for matching that
+ * ignores differences in spaces and line breaks.
+ */
+function compact(text) {
+    let chars = '';
+    const pos = [];
+    for (let i = 0; i < text.length; i++) {
+        if (/\s/.test(text[i])) continue;
+        chars += fold(text[i]);
+        pos.push(i);
+    }
+    return { chars, pos };
+}
+
+function overlaps(spans, start, end) {
+    return spans.some((s) => (start === end
+        ? s.start < start && start < s.end
+        : start < s.end && s.start < end && !(s.start === s.end && (s.start === start || s.start === end))));
+}
+
+/**
+ * Applies edits to the messages of one request. Edits are located in the
+ * texts exactly as they were sent (after regex scripts); the regex-hidden
+ * parts are put back when the final text of a message is built.
+ */
+export class EditApplier {
+    /**
+     * @param {Object} p
+     * @param {{messages: Array<{id:string}>}} p.scene
+     * @param {Record<string,string>} p.rawTexts   texts the request was based on
+     * @param {Record<string,string>|null} [p.sentTexts] the same texts as sent
+     * @param {string[]} p.targetIds
+     */
+    constructor({ scene, rawTexts, sentTexts = null, targetIds }) {
+        this.scene = scene;
+        this.rawTexts = rawTexts;
+        this.sentTexts = sentTexts ?? rawTexts;
+        this.target = new Set(targetIds);
+        /** @type {Map<string, Array<{start:number,end:number,text:string,seq:number}>>} */
+        this.spans = new Map();
+        this.lastStart = new Map();
+        this.seq = 0;
+        /** Every edit received, in order (accepted or not). */
+        this.received = [];
+        /** Accepted edits as change entries ({messageId, before, after, reason}). */
+        this.accepted = [];
+        this.warnings = [];
+    }
+
+    /**
+     * Applies one edit.
+     * @param {ParsedEdit} edit
+     * @returns {{ok: boolean, messageId: string|null}}
+     */
+    add(edit) {
+        this.received.push(edit);
+        const msg = this.scene.messages[edit.num - 1];
+        const label = `#${edit.num}`;
+        const reject = (text) => {
+            if (text) this.warnings.push(text);
+            return { ok: false, messageId: msg?.id ?? null };
+        };
+        if (!msg) return reject(`存在しないメッセージ番号 ${edit.num} への修正を無視しました。`);
+        if (!this.target.has(msg.id)) return reject(`推敲対象外のメッセージ ${label} への修正を無視しました（変更していません）。`);
+        if (edit.before == null || edit.after == null) return reject(`メッセージ ${label} の修正の形式が不完全だったため無視しました。`);
+        if (edit.before === edit.after) return reject(null);
+
+        const sent = this.sentTexts[msg.id] ?? '';
+        const spans = this.spans.get(msg.id) ?? [];
+        const loc = this.locate(sent, edit, spans, this.lastStart.get(msg.id) ?? 0);
+        if (loc === 'duplicate') return reject(null);
+        if (!loc) {
+            const shown = edit.before.length > 40 ? `${edit.before.slice(0, 40)}…` : edit.before;
+            return reject(edit.before
+                ? `メッセージ ${label}: 修正箇所「${shown}」が本文に見つからなかったため、この修正は反映していません。`
+                : `メッセージ ${label}: 追加位置が指定されていない修正を反映できませんでした。`);
+        }
+        if (loc === 'overlap') {
+            const shown = edit.before.length > 40 ? `${edit.before.slice(0, 40)}…` : edit.before;
+            return reject(`メッセージ ${label}: 修正箇所「${shown}」が別の修正と重なっているため、この修正は反映していません。`);
+        }
+        spans.push({ ...loc.span, seq: this.seq++ });
+        spans.sort((a, b) => a.start - b.start || a.seq - b.seq);
+        this.spans.set(msg.id, spans);
+        this.lastStart.set(msg.id, loc.matchStart);
+        this.accepted.push({ messageId: msg.id, before: edit.before.trim(), after: edit.after.trim(), reason: edit.reason ?? '' });
+        return { ok: true, messageId: msg.id };
+    }
+
+    /** Finds where an edit applies; returns the minimal changed span. */
+    locate(sent, edit, spans, from) {
+        const { before, after } = edit;
+        if (!before) {
+            // Only an empty message can take an edit without an anchor.
+            if (sent.trim()) return null;
+            return { span: { start: 0, end: sent.length, text: after }, matchStart: 0 };
+        }
+        const [p, s] = commonEdges(before, after);
+        const text = after.slice(p, after.length - s);
+
+        // 1) Exact occurrences.
+        const exact = [];
+        for (let i = sent.indexOf(before); i >= 0 && exact.length < 200; i = sent.indexOf(before, i + 1)) exact.push(i);
+        let candidates = exact.map((i) => ({ matchStart: i, start: i + p, end: i + before.length - s }));
+
+        // 2) Ignoring spaces / line breaks / width.
+        if (!candidates.length) {
+            const hay = compact(sent);
+            const needle = compact(before);
+            if (!needle.chars) return null;
+            // Index of the k-th non-space character of `before` for a position in it.
+            const nonSpaceBefore = (pos) => {
+                let k = 0;
+                for (let i = 0; i < pos; i++) if (!/\s/.test(before[i])) k++;
+                return k;
+            };
+            const kp = nonSpaceBefore(p);
+            const ks = nonSpaceBefore(before.length - s);
+            for (let i = hay.chars.indexOf(needle.chars); i >= 0 && candidates.length < 200; i = hay.chars.indexOf(needle.chars, i + 1)) {
+                const at = (k) => (k < needle.chars.length ? hay.pos[i + k] : hay.pos[i + needle.chars.length - 1] + 1);
+                const start = at(kp);
+                const end = ks === 0 ? hay.pos[i] : hay.pos[i + ks - 1] + 1;
+                candidates.push({ matchStart: hay.pos[i], start: Math.min(start, end), end });
+            }
+        }
+        if (!candidates.length) return null;
+
+        const same = (c) => spans.some((x) => x.start === c.start && x.end === c.end && x.text === text);
+        if (candidates.some(same) && candidates.every((c) => same(c) || overlaps(spans, c.start, c.end))) return 'duplicate';
+        const free = candidates.filter((c) => !overlaps(spans, c.start, c.end));
+        if (!free.length) return 'overlap';
+        const pick = free.find((c) => c.matchStart >= from) ?? free[0];
+        let { start, end } = pick;
+        // Deleting a whole line also removes its line break (the tags cannot carry it).
+        if (!text && end > start && (start === 0 || sent[start - 1] === '\n') && sent[end] === '\n'
+            && !overlaps(spans, start, end + 1)) end += 1;
+        return { span: { start, end, text }, matchStart: pick.matchStart };
+    }
+
+    /** Ids of the messages changed so far. */
+    changedIds() {
+        return [...this.spans.keys()].filter((id) => this.spans.get(id).length);
+    }
+
+    /**
+     * The current text of one message.
+     * @returns {{text: string, lost: string[]}}
+     */
+    build(messageId) {
+        const raw = this.rawTexts[messageId] ?? '';
+        const sent = this.sentTexts[messageId] ?? raw;
+        const spans = this.spans.get(messageId);
+        if (!spans?.length) return { text: raw, lost: [] };
+        let out = '';
+        let pos = 0;
+        for (const sp of spans) {
+            out += sent.slice(pos, sp.start) + sp.text;
+            pos = Math.max(pos, sp.end);
+        }
+        out += sent.slice(pos);
+        if (sent === raw) return { text: out, lost: [] };
+        const r = restoreRegexed(raw, sent, out);
+        return { text: r.text, lost: r.lost };
+    }
+
+    /** Texts of every message with the accepted edits applied. */
+    texts() {
+        const out = { ...this.rawTexts };
+        const warnings = [];
+        for (const id of this.changedIds()) {
+            const r = this.build(id);
+            out[id] = r.text;
+            if (r.lost.length) {
+                const n = this.scene.messages.findIndex((m) => m.id === id) + 1;
+                warnings.push(`メッセージ #${n}: 正規表現で置き換えて送った部分をAIが書き換えたため、${r.lost.length}か所の元の内容（${r.lost.map((x) => `「${x.length > 30 ? `${x.slice(0, 30)}…` : x}」`).join('、')}）を戻せませんでした。必要なら差分から元に戻してください。`);
+            }
+        }
+        // Safety: only target messages may change.
+        for (const m of this.scene.messages) {
+            if (!this.target.has(m.id) && out[m.id] !== this.rawTexts[m.id]) {
+                throw new Error('検証エラー: 推敲対象外のメッセージに変更が検出されたため、結果を破棄しました。');
+            }
+        }
+        return { texts: out, warnings };
+    }
+}
+
+/**
+ * Feeds a growing (streamed) reply into an applier, applying each edit block
+ * once it is complete.
+ */
+export class EditStream {
+    /** @param {EditApplier} applier */
+    constructor(applier) {
+        this.applier = applier;
+        this.count = 0;
+        this.done = false;
+        this.partial = false;
+        this.tail = '';
+        this.lastLength = -1;
+    }
+
+    /**
+     * @param {string} text the whole reply received so far
+     * @returns {string[]} ids of messages changed by the new edits
+     */
+    feed(text) {
+        if (text.length === this.lastLength) return [];
+        this.lastLength = text.length;
+        const r = parseEdits(text);
+        this.done = r.done;
+        this.partial = r.partial;
+        this.tail = r.tail;
+        const changed = new Set();
+        for (let i = this.count; i < r.edits.length; i++) {
+            const res = this.applier.add(r.edits[i]);
+            if (res.ok) changed.add(res.messageId);
+        }
+        this.count = Math.max(this.count, r.edits.length);
+        return [...changed];
+    }
+}

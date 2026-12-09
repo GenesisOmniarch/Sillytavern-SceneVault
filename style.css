@@ -1610,6 +1610,8 @@
 
 .sv-result__title.is-ok .sv-icon { color: var(--sv-success); }
 .sv-result__title.is-error .sv-icon { color: var(--sv-danger); }
+.sv-result__title.is-warn .sv-icon { color: var(--sv-warn); }
+.sv-result--pending { border-color: rgba(240, 180, 74, 0.45); }
 
 .sv-result__stats {
     display: flex;

@@ -18,24 +18,22 @@ export const DEFAULT_SYSTEM_PROMPT = `あなたは熟練した小説・ロール
 export const DEFAULT_AUTO_GUIDE = '文章表現、描写、構成、テンポ、自然さを総合的に見直し、シーン全体の完成度を高めてください。誤字脱字・不自然な言い回し・重複表現の修正、情景や感情の描写の補強、文のリズムの調整を含みます。';
 
 const FORMAT_RULES = `## 出力形式（厳守）
-推敲対象のメッセージだけを、次の形式で順番に出力してください。対象外のメッセージは文脈として読むだけで、出力に含めないでください。
-メッセージの統合・分割・追加・削除はしないでください。メッセージ番号の見出し（[#番号]）は本文に含めないでください。
+メッセージ全文を書き直して出力しないでください。変更する箇所だけを、修正1件ごとに次のブロックで出力してください。変更しない部分は一切出力しません。
 
-<revised id="メッセージ番号">
-推敲後のメッセージ本文（全文）
-</revised>
+<edit id="メッセージ番号">
+<before>変更前の文字列（そのメッセージの本文から一字一句そのまま抜き出す）</before>
+<after>変更後の文字列</after>
+<reason>具体的な変更理由（日本語で簡潔に）</reason>
+</edit>
 
-すべての推敲対象を出力したら、最後に変更点を一覧にしてください。細かい変更もできるだけ個別に記載してください。
-
-<changes>
-<change id="メッセージ番号">
-<before>変更前の該当箇所（原文から一字一句そのまま抜き出す。追加のみの場合は空）</before>
-<after>変更後の該当箇所（推敲後の本文から一字一句そのまま抜き出す。削除のみの場合は空）</after>
-<reason>具体的な変更理由（日本語）</reason>
-</change>
-</changes>
-
-上記の形式以外の前置き・説明・コードブロックは出力しないでください。`;
+- <edit> はメッセージ番号順、同じメッセージ内では本文に出てくる順に出力してください。
+- <before> は本文中で位置が1か所に決まる長さにしてください（短い語句なら前後の語句も含める）。ただし必要以上に長くせず、目安は1〜2文までです。
+- 文章を追加するときは、追加する位置の直前（または直後）にある既存の文章を <before> に入れ、<after> にはその文章に追加分を加えたものを書いてください。
+- 削除するときは <after></after> を空にしてください。
+- 離れた複数の箇所を1つの <edit> にまとめないでください。<edit> 同士の <before> が重ならないようにしてください。
+- メッセージ番号の見出し（[#番号]）は <before>/<after> に含めないでください。推敲対象外のメッセージの <edit> は出力しないでください。メッセージの統合・分割・追加・削除はしないでください。
+- すべての修正を出力し終えたら、最後に <done/> と書いてください。修正が不要なら <done/> だけを出力してください。
+上記以外の前置き・説明・コードブロックは出力しないでください。`;
 
 export const SCENE_FORMAT_HISTORY = 'history';
 export const SCENE_FORMAT_SINGLE = 'single';
@@ -124,7 +122,7 @@ export function buildPrompt({ scene, texts, targetIds, method, instruction, sett
         lines.push('</scene>');
     }
     lines.push('');
-    lines.push(`指定の出力形式（<revised id="番号">…</revised> と <changes>）で、メッセージ番号 ${nums.join(', ')} を出力してください。`);
+    lines.push(`指定の出力形式（修正箇所ごとの <edit id="番号">…</edit>、最後に <done/>）で、メッセージ番号 ${nums.join(', ')} の修正箇所だけを出力してください。`);
 
     const prompt = lines.join('\n');
     const taskText = `${systemPrompt}\n\n---\n\n${prompt}`;
@@ -159,6 +157,19 @@ export function splitBatches(targetIds, texts, budget) {
     return batches;
 }
 
+/**
+ * Messages appended to a request to resume an interrupted reply: the edits
+ * already received (as the AI's own turn) and a short request to go on. The
+ * last message stays a user message, as some backends require.
+ * @param {string} doneText edit blocks already received (canonical format)
+ */
+export function continuationMessages(doneText) {
+    return [
+        { role: 'assistant', content: doneText },
+        { role: 'user', content: '出力が途中で途切れました。上の続きから、同じ形式で残りの修正だけを出力してください。すでに出力した <edit> は繰り返さないでください。すべて出力し終えたら最後に <done/> と書いてください。' },
+    ];
+}
+
 /** Rough token estimate good enough for warnings (CJK ≈ 1 token / char). */
 export function estimateTokens(text) {
     const cjk = (text.match(/[　-鿿豈-﫿＀-￯]/g) ?? []).length;
@@ -183,12 +194,42 @@ export class GenerationCancelled extends Error {
     }
 }
 
-/** Reads a streamed response (ST's generator function) to the end. */
-async function readStream(result, signal, onProgress) {
+/** The stream stopped delivering data (the connection hangs). */
+export class StreamStalledError extends Error {
+    constructor(seconds) {
+        super(`ストリーミングが途中で止まりました（${seconds}秒間データが届きませんでした）。接続が切れた可能性があります。`);
+        this.name = 'StreamStalledError';
+    }
+}
+
+const STALLED = Symbol('stalled');
+
+/**
+ * Reads a streamed response (ST's generator function) to the end.
+ * stallMs: once data has started to arrive, give up when nothing more comes
+ * for this long (SillyTavern keeps a dropped upstream connection open).
+ */
+async function readStream(result, signal, onProgress, stallMs = 0) {
     if (typeof result !== 'function') return readJson(result);
     let text = '';
-    for await (const chunk of result()) {
+    let started = false;
+    const gen = result();
+    const it = typeof gen?.[Symbol.asyncIterator] === 'function' ? gen[Symbol.asyncIterator]() : gen;
+    for (;;) {
+        const next = it.next();
+        let timer;
+        const r = started && stallMs > 0
+            ? await Promise.race([next, new Promise((res) => (timer = setTimeout(() => res(STALLED), stallMs)))])
+            : await next;
+        clearTimeout(timer);
+        if (r === STALLED) {
+            next.catch(() => { });
+            throw new StreamStalledError(Math.round(stallMs / 1000));
+        }
+        if (r.done) break;
         if (signal?.aborted) throw new GenerationCancelled();
+        started = true;
+        const chunk = r.value;
         text = typeof chunk === 'string' ? chunk : chunk?.text ?? text;
         onProgress?.(text);
     }
@@ -233,7 +274,7 @@ function readJson(data) {
     const reasoning = String(choice.message?.reasoning_content ?? choice.message?.reasoning ?? '');
     if (text.trim()) return text;
     // Some proxies put everything into the reasoning field.
-    if (/<revised\b/i.test(reasoning)) return reasoning;
+    if (/<(revised|edit)\b/i.test(reasoning)) return reasoning;
 
     const reasons = [
         choice.finish_reason, choice.native_finish_reason,
@@ -269,7 +310,7 @@ const HTTP_HINTS = {
     503: '接続先が利用できません（混雑・メンテナンス中）',
     504: '接続先がタイムアウトしました',
     522: '接続先に接続できませんでした（Cloudflare 522）',
-    524: '接続先が約100秒以内に応答を始めずタイムアウトしました（Cloudflare 524）。SceneVault の設定「一度に推敲する量」を小さくするか、部分修正で対象を減らしてください',
+    524: '接続先が約100秒以内に応答を始めずタイムアウトしました（Cloudflare 524）。部分修正で対象を減らすか、SceneVault の設定「一度に推敲する量」で分割してください',
 };
 const STATUS_TEXT = { 'Bad Request': 400, Unauthorized: 401, Forbidden: 403, 'Not Found': 404, 'Request Timeout': 408, 'Payload Too Large': 413, 'Too Many Requests': 429, 'Internal Server Error': 500, 'Bad Gateway': 502, 'Service Unavailable': 503, 'Gateway Timeout': 504 };
 
@@ -327,14 +368,15 @@ export function streamingDefault() {
  * @param {boolean} [p.stream]
  * @param {object|null} [p.presetData]   sampling settings of a named preset (null = current)
  * @param {(text: string) => void} [p.onProgress]
+ * @param {number} [p.stallMs]  stream: fail when no data arrives for this long
  */
-export async function callModel({ messages, responseLength, signal, profileId = null, stream = false, presetData = null, notifyExtensions = false, onProgress }) {
+export async function callModel({ messages, responseLength, signal, profileId = null, stream = false, presetData = null, notifyExtensions = false, onProgress, stallMs = 0 }) {
     const ctx = globalThis.SillyTavern?.getContext?.();
     if (!ctx) throw new Error('SillyTavern のコンテキストが取得できません');
     const length = responseLength && responseLength > 0 ? responseLength : null;
     const wrap = (err) => {
         if (signal?.aborted || err?.name === 'AbortError') return new GenerationCancelled();
-        if (err instanceof GenerationCancelled || err instanceof EmptyResponseError) return err;
+        if (err instanceof GenerationCancelled || err instanceof EmptyResponseError || err instanceof StreamStalledError) return err;
         return new Error(describeError(err), { cause: err });
     };
 
@@ -344,7 +386,7 @@ export async function callModel({ messages, responseLength, signal, profileId = 
         if (!svc?.sendRequest) throw new Error('接続プロファイルを使うには Connection Manager 拡張機能が必要です。');
         try {
             const result = await svc.sendRequest(profileId, messages, length ?? undefined, { stream, signal, extractData: stream, includePreset: true });
-            return await readStream(result, signal, onProgress);
+            return await readStream(result, signal, onProgress, stallMs);
         } catch (err) {
             throw wrap(err);
         }
@@ -367,7 +409,7 @@ export async function callModel({ messages, responseLength, signal, profileId = 
             if (notifyExtensions && types?.CHAT_COMPLETION_SETTINGS_READY) await ctx.eventSource?.emit?.(types.CHAT_COMPLETION_SETTINGS_READY, payload);
             if (signal?.aborted) throw new GenerationCancelled();
             const result = await ccs.sendRequest(payload, false, signal);
-            return await readStream(result, signal, onProgress);
+            return await readStream(result, signal, onProgress, stallMs);
         } catch (err) {
             throw wrap(err);
         }
