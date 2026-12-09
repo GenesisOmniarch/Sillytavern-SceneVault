@@ -212,6 +212,7 @@ const STALLED = Symbol('stalled');
 async function readStream(result, signal, onProgress, stallMs = 0) {
     if (typeof result !== 'function') return readJson(result);
     let text = '';
+    let reasoning = '';
     let started = false;
     const gen = result();
     const it = typeof gen?.[Symbol.asyncIterator] === 'function' ? gen[Symbol.asyncIterator]() : gen;
@@ -231,8 +232,11 @@ async function readStream(result, signal, onProgress, stallMs = 0) {
         started = true;
         const chunk = r.value;
         text = typeof chunk === 'string' ? chunk : chunk?.text ?? text;
-        onProgress?.(text, { reasoning: chunk?.state?.reasoning?.length ?? 0 });
+        if (typeof chunk?.state?.reasoning === 'string') reasoning = chunk.state.reasoning;
+        onProgress?.(text, { reasoning: reasoning.length, reasoningText: reasoning });
     }
+    // Some proxies stream the whole answer in the reasoning field.
+    if (!text.trim() && /<(edit|revised)\b|<done\s*\/?>/i.test(reasoning)) return reasoning;
     if (!text.trim()) {
         throw new EmptyResponseError('AIの応答が空でした（ストリーミング）。安全フィルター等でブロックされた可能性があります。SceneVault の設定でストリーミングを「オフ」にして再実行すると、ブロックの理由が表示されます。', '');
     }

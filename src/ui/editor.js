@@ -1189,6 +1189,37 @@ export class EditorView {
         }, 120);
     }
 
+    /**
+     * Applies edits found in a text to a copy of the applier, for display only.
+     * @returns {{overlay: Record<string,string>|null, focus: string|null, count: number}}
+     */
+    previewEdits(applier, text) {
+        const copy = new EditApplier({ scene: this.scene, rawTexts: applier.rawTexts, sentTexts: applier.sentTexts, targetIds: [...applier.target] });
+        for (const e of applier.received) copy.add(e);
+        const es = new EditStream(copy);
+        const changed = es.feed(text);
+        const overlay = {};
+        for (const id of copy.changedIds()) overlay[id] = copy.build(id).text;
+        const t = es.tentative();
+        if (t) overlay[t.messageId] = t.text;
+        return { overlay: Object.keys(overlay).length ? overlay : null, focus: t?.messageId ?? changed.at(-1) ?? null, count: copy.accepted.length - applier.accepted.length };
+    }
+
+    /** Shows the model's reasoning, updating while it streams. */
+    showReasoning() {
+        const pre = h('pre.sv-raw.sv-reasoning', null, this.lastReasoning || '（推論はまだ届いていません）');
+        openDialog({ title: 'AIの推論（reasoning）', body: pre, width: 'min(820px, 96vw)', actions: [{ label: '閉じる', variant: 'primary', value: true }] });
+        const timer = setInterval(() => {
+            if (!pre.isConnected) return clearInterval(timer);
+            const text = this.lastReasoning || '';
+            if (pre.textContent !== text && text) {
+                const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+                pre.textContent = text;
+                if (atEnd) pre.scrollTop = pre.scrollHeight;
+            }
+        }, 700);
+    }
+
     /** Keeps the message being edited in view, unless the user scrolled away. */
     followLive() {
         if (!this.state.running || !this.liveFocus) return;
@@ -1240,6 +1271,8 @@ export class EditorView {
         const appliedEl = h('span');
         const phaseEl = h('b', null, resuming ? '続きを待っています…' : 'AIの応答を待っています…');
         this.followPaused = false;
+        const reasonBtn = h('button.sv-linkbtn', { type: 'button', hidden: true, onclick: () => this.showReasoning() }, icon('fa-brain'), '推論を見る');
+        this.lastReasoning = '';
         this.followBtn = h('button.sv-linkbtn', {
             type: 'button', hidden: true, onclick: () => {
                 this.followPaused = false;
@@ -1251,7 +1284,7 @@ export class EditorView {
         this.progressEl.replaceChildren(h('div.sv-spinner'), h('div.sv-progress__text', null,
             phaseEl,
             h('span.sv-muted.sv-small', null, `${run.targetIds.length}件のメッセージ · `, batchEl, appliedEl, timeEl),
-            this.followBtn), cancelBtn);
+            h('span.sv-progress__links', null, reasonBtn, this.followBtn)), cancelBtn);
         let received = 0;
         let batchStarted = started;
         // Stream timeline of the current request (also for the diagnostics).
@@ -1264,7 +1297,9 @@ export class EditorView {
             timeEl.textContent = `${sec(Date.now() - started)}秒${received ? ` · 受信 ${received.toLocaleString()}文字` : ''}`;
             if (!stats) return;
             if (received) phaseEl.textContent = this.liveWriting ? 'AIが修正を書いています…' : 'AIが推敲しています…';
+            else if (stats.inReasoning) phaseEl.textContent = `AIが推論欄に修正を書いています…（${stats.inReasoning}件）`;
             else if (stats.reasoning) phaseEl.textContent = `AIが考えています…（推論 ${stats.reasoning.toLocaleString()}文字）`;
+            if (stats.reasoning) reasonBtn.hidden = false;
             else if (stats.chunks) phaseEl.textContent = 'AIが応答を始めました…';
             else phaseEl.textContent = `AIの応答を待っています…（${sec(Date.now() - stats.sentAt)}秒）`;
         };
@@ -1290,18 +1325,22 @@ export class EditorView {
                 tick();
 
                 const es = new EditStream(applier);
-                stats = { stream: req.stream, sentAt: Date.now(), firstChunk: null, firstText: null, firstEdit: null, chunks: 0, reasoning: 0, chars: 0, edits: 0 };
+                stats = { stream: req.stream, sentAt: Date.now(), firstChunk: null, firstText: null, firstEdit: null, chunks: 0, reasoning: 0, reasoningText: '', chars: 0, edits: 0, inReasoning: 0 };
                 this.streamStats = stats;
+                // Edits found in the reasoning field: some proxies put the answer there.
+                const reasoningEdits = () => (es.count === 0 && !es.done && /<edit\s+id/i.test(stats.reasoningText) ? stats.reasoningText : null);
                 const sync = (text, info) => {
                     const now = Date.now();
                     if (info) {
                         stats.chunks++;
                         stats.firstChunk ??= now - stats.sentAt;
                         stats.reasoning = Math.max(stats.reasoning, info.reasoning ?? 0);
+                        if (typeof info.reasoningText === 'string') stats.reasoningText = info.reasoningText;
                     }
                     if (text.length && stats.firstText == null) stats.firstText = now - stats.sentAt;
                     stats.chars = text.length;
                     received = text.length;
+                    this.lastReasoning = stats.reasoningText;
                     const changed = es.feed(text);
                     if (applier.received.length !== run.received.length) {
                         run.received = applier.received.slice();
@@ -1315,8 +1354,20 @@ export class EditorView {
                         stats.firstEdit ??= now - stats.sentAt;
                     }
                     // The edit still being written is shown as it arrives (not saved until complete).
-                    const t = es.tentative();
-                    const overlay = t ? { [t.messageId]: t.text } : null;
+                    let t = es.tentative();
+                    let overlay = t ? { [t.messageId]: t.text } : null;
+                    const fromReasoning = !text.trim() ? reasoningEdits() : null;
+                    if (fromReasoning && now - (stats.previewAt ?? 0) > 300) {
+                        // Shown, not accepted: it is adopted only if the answer field stays empty.
+                        stats.previewAt = now;
+                        const preview = this.previewEdits(applier, fromReasoning);
+                        overlay = preview.overlay;
+                        t = preview.focus ? { messageId: preview.focus } : null;
+                        stats.inReasoning = preview.count;
+                    } else if (fromReasoning) {
+                        overlay = this.liveOverlay;
+                        t = this.liveFocus ? { messageId: this.liveFocus } : null;
+                    }
                     const overlayChanged = JSON.stringify(overlay) !== JSON.stringify(this.liveOverlay);
                     this.liveOverlay = overlay;
                     this.liveWriting = Boolean(t);
@@ -1327,13 +1378,23 @@ export class EditorView {
                 };
                 raw = '';
                 run.requests = (run.requests ?? 0) + 1;
-                raw = await callModel({
-                    messages, responseLength: req.responseLength, signal: this.abort.signal, profileId: req.profileId,
-                    stream: req.stream, presetData: req.presetData,
-                    notifyExtensions: Boolean(this.settings.notifyExtensions),
-                    onProgress: sync,
-                    stallMs: this.stallMs(),
-                });
+                try {
+                    raw = await callModel({
+                        messages, responseLength: req.responseLength, signal: this.abort.signal, profileId: req.profileId,
+                        stream: req.stream, presetData: req.presetData,
+                        notifyExtensions: Boolean(this.settings.notifyExtensions),
+                        onProgress: sync,
+                        stallMs: this.stallMs(),
+                    });
+                } catch (err) {
+                    // Keep the edits that came in the reasoning field, so the run can be resumed.
+                    const r = reasoningEdits();
+                    if (r) sync(r);
+                    throw err;
+                }
+                if (raw === stats.reasoningText && raw) {
+                    run.warnings.push('接続先が修正を本文ではなく推論欄（reasoning）で返したため、推論欄の内容を使いました。');
+                }
                 sync(raw);
 
                 let legacy = null;
@@ -1699,6 +1760,7 @@ export class EditorView {
             `messages: ${(req.messages ?? []).map((m) => `${m.role}(${m.content.length})`).join(' → ')}`,
             `error: ${r.message}`,
             `stream timeline: ${this.streamSummary() || '(none)'}`,
+            `reasoning: ${(this.lastReasoning ?? '').length} chars / contains <edit>: ${/<edit\s+id/i.test(this.lastReasoning ?? '') ? 'yes' : 'no'}`,
             `AI response head: ${truncate(String(r.raw ?? '').replace(/\s+/g, ' '), 300) || '(none)'}`,
         ];
         const text = lines.join('\n');
@@ -1711,6 +1773,9 @@ export class EditorView {
     }
 
     showRaw(raw) {
+        if (this.lastReasoning && this.lastReasoning !== raw) {
+            raw = `【推論（reasoning）${this.lastReasoning.length.toLocaleString()}文字】\n${this.lastReasoning}\n\n【本文】\n${raw}`;
+        }
         openDialog({
             title: 'AIの応答（生データ）',
             body: h('textarea.sv-input.sv-textarea.sv-raw', { readonly: true, value: raw, rows: 18, spellcheck: false }),
