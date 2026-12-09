@@ -101,7 +101,7 @@ test('a heading echoed by the AI is not kept in the revised text', async () => {
 test('empty upstream errors and Cloudflare timeouts are explained', async () => {
     const { describeError } = await import('../src/ai.js');
     assert.match(describeError(new Error('<none>')), /内容がありませんでした/);
-    assert.match(describeError(new Error('Got response status 524')), /HTTP 524 — .*一度に推敲する量/);
+    assert.match(describeError(new Error('Got response status 524')), /HTTP 524 — .*推論/);
     assert.match(describeError(new Error('<html>… A timeout occurred … Error code 524')), /タイムアウト/);
 });
 

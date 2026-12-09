@@ -194,6 +194,35 @@ export class GenerationCancelled extends Error {
     }
 }
 
+/**
+ * Request fields that ask the model to think less (or more) for this request.
+ *
+ * SillyTavern forwards `reasoning_effort` itself for most sources, but not to a
+ * "Custom (OpenAI-compatible)" endpoint; there it is sent through the
+ * endpoint's additional body parameters, kept together with the user's own.
+ * @param {string} effort  '' = send nothing (the endpoint's default)
+ * @param {{source: string, includeBody?: string}} p
+ * @returns {Promise<object>} fields to merge into the request payload
+ */
+export async function reasoningPayload(effort, { source, includeBody = '' }) {
+    if (!effort) return {};
+    if (source !== 'custom') return { reasoning_effort: effort };
+    let base = {};
+    if (includeBody.trim()) {
+        try {
+            const lib = await import(/* webpackIgnore: true */ new URL('../../../../../lib.js', import.meta.url).href);
+            const parsed = lib.yaml.parse(includeBody);
+            if (Array.isArray(parsed)) parsed.forEach((x) => x && typeof x === 'object' && !Array.isArray(x) && Object.assign(base, x));
+            else if (parsed && typeof parsed === 'object') base = parsed;
+        } catch {
+            // Unreadable: keep the user's text and add one line (YAML mapping).
+            return { custom_include_body: `${includeBody.trimEnd()}\nreasoning_effort: ${effort}` };
+        }
+    }
+    // JSON is valid YAML.
+    return { custom_include_body: JSON.stringify({ ...base, reasoning_effort: effort }) };
+}
+
 /** The stream stopped delivering data (the connection hangs). */
 export class StreamStalledError extends Error {
     constructor(seconds) {
@@ -314,7 +343,7 @@ const HTTP_HINTS = {
     503: '接続先が利用できません（混雑・メンテナンス中）',
     504: '接続先がタイムアウトしました',
     522: '接続先に接続できませんでした（Cloudflare 522）',
-    524: '接続先が約100秒以内に応答を始めずタイムアウトしました（Cloudflare 524）。部分修正で対象を減らすか、SceneVault の設定「一度に推敲する量」で分割してください',
+    524: '接続先が約100秒以内に応答を始めずタイムアウトしました（Cloudflare 524）。AIが書き始める前の推論（思考）に時間がかかっている可能性が高いです。SceneVault の設定「推敲時のAIの推論（思考）の量」を「少なめ」にするか、部分修正で対象を減らしてください',
 };
 const STATUS_TEXT = { 'Bad Request': 400, Unauthorized: 401, Forbidden: 403, 'Not Found': 404, 'Request Timeout': 408, 'Payload Too Large': 413, 'Too Many Requests': 429, 'Internal Server Error': 500, 'Bad Gateway': 502, 'Service Unavailable': 503, 'Gateway Timeout': 504 };
 
@@ -374,7 +403,7 @@ export function streamingDefault() {
  * @param {(text: string, info: {reasoning: number}) => void} [p.onProgress]
  * @param {number} [p.stallMs]  stream: fail when no data arrives for this long
  */
-export async function callModel({ messages, responseLength, signal, profileId = null, stream = false, presetData = null, notifyExtensions = false, onProgress, stallMs = 0 }) {
+export async function callModel({ messages, responseLength, signal, profileId = null, stream = false, presetData = null, notifyExtensions = false, onProgress, stallMs = 0, extraPayload = {} }) {
     const ctx = globalThis.SillyTavern?.getContext?.();
     if (!ctx) throw new Error('SillyTavern のコンテキストが取得できません');
     const length = responseLength && responseLength > 0 ? responseLength : null;
@@ -389,7 +418,7 @@ export async function callModel({ messages, responseLength, signal, profileId = 
         const svc = ctx.ConnectionManagerRequestService;
         if (!svc?.sendRequest) throw new Error('接続プロファイルを使うには Connection Manager 拡張機能が必要です。');
         try {
-            const result = await svc.sendRequest(profileId, messages, length ?? undefined, { stream, signal, extractData: stream, includePreset: true });
+            const result = await svc.sendRequest(profileId, messages, length ?? undefined, { stream, signal, extractData: stream, includePreset: true }, { ...extraPayload });
             return await readStream(result, signal, onProgress, stallMs);
         } catch (err) {
             throw wrap(err);
@@ -404,7 +433,7 @@ export async function callModel({ messages, responseLength, signal, profileId = 
     const ccs = ctx.ChatCompletionService;
     if (ctx.mainApi === 'openai' && typeof ccs?.presetToGeneratePayload === 'function' && typeof ccs?.sendRequest === 'function' && typeof ctx.getChatCompletionModel === 'function') {
         try {
-            const override = { messages, model: ctx.getChatCompletionModel(ctx.chatCompletionSettings), stream };
+            const override = { ...extraPayload, messages, model: ctx.getChatCompletionModel(ctx.chatCompletionSettings), stream };
             if (length) override.max_tokens = length;
             const payload = await ccs.presetToGeneratePayload(samplingOnly(presetData), {}, override);
             const types = ctx.eventTypes ?? ctx.event_types;

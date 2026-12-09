@@ -15,7 +15,7 @@ import { h, icon, toast, openDialog, tagInput, applyThemeClass } from './src/ui/
 import { formatDate, parseTags, truncate } from './src/util.js';
 import { listProfiles, listPresetNames, PRESET_CURRENT, PRESET_NONE, CONNECTION_CURRENT } from './src/connection.js';
 
-const VERSION = '1.7.4';
+const VERSION = '1.7.5';
 
 const DEFAULT_SETTINGS = Object.freeze({
     storage: 'server',
@@ -25,6 +25,7 @@ const DEFAULT_SETTINGS = Object.freeze({
     preset: '__current__',
     promptLayout: 'standard',
     stream: 'on',
+    reasoningEffort: '',
     notifyExtensions: false,
     applyRegex: true,
     sceneFormat: 'history',
@@ -393,6 +394,17 @@ function addSettingsPanel() {
         s.stream = streamSel.value;
         saveSettings();
     });
+    const effortSel = h('select.text_pole',
+        null,
+        h('option', { value: '' }, '指定しない（接続先の既定）'),
+        h('option', { value: 'low' }, '少なめ（low）'),
+        h('option', { value: 'medium' }, '普通（medium）'),
+        h('option', { value: 'high' }, '多め（high）'));
+    effortSel.value = s.reasoningEffort || '';
+    effortSel.addEventListener('change', () => {
+        s.reasoningEffort = effortSel.value;
+        saveSettings();
+    });
 
     const promptArea = h('textarea.text_pole.textarea_compact', { rows: 6, placeholder: DEFAULT_SYSTEM_PROMPT });
     promptArea.value = s.systemPrompt;
@@ -440,6 +452,7 @@ function addSettingsPanel() {
                 field('シーンの送り方', formatSel, '「チャット履歴として送る」: シーンのユーザー発言をユーザー、キャラクターの発言をアシスタントのメッセージとして、通常のチャット履歴と同じ形で送り、その後に推敲の依頼を送ります。各メッセージの先頭には番号の見出し（[#1 名前] など）が付きます。'),
                 field('プロンプトの並び', layoutSel, '「通常チャットと同じ」: シーンの後に推敲依頼（ユーザーメッセージ）を入れ、その後ろに履歴後のプロンプトが続きます。「必ず最後」: 推敲依頼を最後のユーザーメッセージにします。編集画面の「送信内容を確認」で実際の内容を確認できます。'),
                 field('ストリーミング', streamSel, '推敲ではシーン全体を書き直すため応答が長く、ストリーミングなしでは途中の中継サーバー（Cloudflare など）が約100秒でタイムアウトすることがあります（エラー 524）。接続先がストリーミングに対応していない場合だけオフにしてください。'),
+                field('推敲時のAIの推論（思考）の量', effortSel, '推敲のリクエストにだけ reasoning_effort を付けて送ります。推論はAIが書き始める前に行われ、出力トークンとして課金されることが多いため、「少なめ」にすると応答開始が早くなり（Cloudflare 524 の回避）、料金も下がります。接続先が対応していない場合はエラーになるか無視されるので、その場合は「指定しない」に戻してください。Custom（OpenAI互換）接続では「追加のボディパラメーター」に足して送ります（通常のチャットの設定は変わりません）。'),
                 h('label.checkbox_label', null, regexBox, h('span', null, '正規表現（Regex 拡張機能）を適用する')),
                 h('small.sv-st-hint', null, '通常のチャットと同じく、「送信プロンプトを変更」などの正規表現を各メッセージに適用してから送ります。正規表現で取り除いた部分（ステータス欄など）は、推敲後の本文に自動で戻されます。'),
                 h('label.checkbox_label', null, notifyBox, h('span', null, '他の拡張機能にリクエストを渡す（上級者向け）')),
