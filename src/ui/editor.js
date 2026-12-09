@@ -12,6 +12,25 @@ import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData
 import { formatDate, formatRelative, truncate, debounce } from '../util.js';
 import { promptTexts as regexPromptTexts } from '../regex.js';
 
+/** Waits before retrying a failed connection (ms). */
+const RETRY_DELAYS = [3000, 10000];
+
+/** setTimeout that ends early (with GenerationCancelled) when the run is cancelled. */
+function abortableDelay(ms, signal) {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) return reject(new GenerationCancelled());
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(new GenerationCancelled());
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
 const KIND_LABELS = { replace: '置換', insert: '追加', delete: '削除' };
 const METHOD_LABELS = { auto: '自動改善', instruction: '自由指示' };
 
@@ -1298,7 +1317,8 @@ export class EditorView {
             timeEl.textContent = `${sec(Date.now() - started)}秒${received ? ` · 受信 ${received.toLocaleString()}文字` : ''}`;
             if (!stats) return;
             if (stats.reasoning) reasonBtn.hidden = false;
-            if (received) phaseEl.textContent = this.liveWriting ? 'AIが修正を書いています…' : 'AIが推敲しています…';
+            if (stats.retry) phaseEl.textContent = `接続に失敗しました。${Math.max(0, Math.ceil((stats.retry.at - Date.now()) / 1000))}秒後に再試行します（${stats.retry.n}/${RETRY_DELAYS.length}）…`;
+            else if (received) phaseEl.textContent = this.liveWriting ? 'AIが修正を書いています…' : 'AIが推敲しています…';
             else if (stats.inReasoning) phaseEl.textContent = `AIが推論欄に修正を書いています…（${stats.inReasoning}件）`;
             else if (stats.reasoning) phaseEl.textContent = `AIが考えています…（推論 ${stats.reasoning.toLocaleString()}文字）`;
             else if (stats.chunks) phaseEl.textContent = 'AIが応答を始めました…';
@@ -1379,20 +1399,39 @@ export class EditorView {
                     tick();
                 };
                 raw = '';
-                run.requests = (run.requests ?? 0) + 1;
-                try {
-                    raw = await callModel({
-                        messages, responseLength: req.responseLength, signal: this.abort.signal, profileId: req.profileId,
-                        stream: req.stream, presetData: req.presetData,
-                        notifyExtensions: Boolean(this.settings.notifyExtensions),
-                        onProgress: sync,
-                        stallMs: this.stallMs(),
-                    });
-                } catch (err) {
-                    // Keep the edits that came in the reasoning field, so the run can be resumed.
-                    const r = reasoningEdits();
-                    if (r) sync(r);
-                    throw err;
+                // A connection that failed before anything arrived (network / DNS hiccup,
+                // 502/503) is retried a couple of times; nothing was generated, so it costs nothing.
+                for (let attempt = 0; ; attempt++) {
+                    run.requests = (run.requests ?? 0) + 1;
+                    try {
+                        raw = await callModel({
+                            messages, responseLength: req.responseLength, signal: this.abort.signal, profileId: req.profileId,
+                            stream: req.stream, presetData: req.presetData,
+                            notifyExtensions: Boolean(this.settings.notifyExtensions),
+                            onProgress: sync,
+                            stallMs: this.stallMs(),
+                        });
+                        break;
+                    } catch (err) {
+                        const transient = !(err instanceof GenerationCancelled) && !stats.chunks && /HTTP 50[23]\b/.test(err.message);
+                        if (transient && attempt < RETRY_DELAYS.length) {
+                            const wait = RETRY_DELAYS[attempt];
+                            stats.retry = { at: Date.now() + wait, n: attempt + 1 };
+                            tick();
+                            try {
+                                await abortableDelay(wait, this.abort.signal);
+                            } finally {
+                                stats.retry = null;
+                            }
+                            stats.sentAt = Date.now();
+                            tick();
+                            continue;
+                        }
+                        // Keep the edits that came in the reasoning field, so the run can be resumed.
+                        const r = reasoningEdits();
+                        if (r) sync(r);
+                        throw err;
+                    }
                 }
                 if (raw === stats.reasoningText && raw) {
                     run.warnings.push('接続先が修正を本文ではなく推論欄（reasoning）で返したため、推論欄の内容を使いました。');
