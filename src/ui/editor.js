@@ -1245,7 +1245,7 @@ export class EditorView {
     async pasteResponse() {
         if (this.state.running) return;
         const area = h('textarea.sv-input.sv-textarea.sv-raw', { rows: 14, spellcheck: false, placeholder: '<edit id="3">\n<before>…</before>\n<after>…</after>\n<reason>…</reason>\n</edit>\n…' });
-        const text = await openDialog({
+        const { result } = openDialog({
             title: 'AIの応答を貼り付けて取り込む',
             body: h('div.sv-rawview', null,
                 h('p.sv-small', null, '推敲の応答（<edit id="番号">…</edit> の並び）を貼り付けると、その修正を本文に反映します。メッセージ番号はこのシーンの番号です。'),
@@ -1256,7 +1256,8 @@ export class EditorView {
                 { label: '取り込む', variant: 'primary', icon: 'fa-file-import', onClick: (close) => close(area.value) },
             ],
         });
-        if (!text || !text.trim()) return;
+        const text = await result;
+        if (typeof text !== 'string' || !text.trim()) return;
         closePopover();
         try {
             if (!this.isViewingDraft) await this.setView('draft');
@@ -1268,6 +1269,9 @@ export class EditorView {
                 run = this.newRun({ targetIds: ids, method: this.state.method, instruction: this.state.method === 'instruction' ? this.state.instruction.trim() : '', batches: [ids] });
                 run.response = { text, reasoning: '', error: '', at: Date.now() };
             }
+            // Show what was taken in as a diff against the text before.
+            this.state.diffOn = true;
+            this.state.baseRef = 'prev';
             const n = await this.importResponse(run, [text]);
             if (n != null) toast('success', `貼り付けた応答から${n}件の修正を取り込みました。`);
         } catch (err) {
