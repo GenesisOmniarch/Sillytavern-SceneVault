@@ -52,8 +52,9 @@ export class EditorView {
         this.session = session;
         this.settings = app.deps.settings;
         this.state = {
-            // An unfinished refinement is shown as a diff so its edits are visible.
-            diffOn: this.settings.diffDefault !== false || Boolean(session.pendingRun),
+            // A scene always opens with its changes highlighted. Turning the
+            // highlight off lasts only while the scene is open.
+            diffOn: true,
             baseRef: this.settings.diffBase === 'original' && !session.pendingRun ? 'original' : 'prev',
             viewRef: 'draft',
             targetMode: 'all',
@@ -118,13 +119,14 @@ export class EditorView {
         this.diffSwitch = toggleSwitch('差分表示', this.state.diffOn, (on) => {
             this.state.diffOn = on;
             this.state.editingId = null;
-            this.settings.diffDefault = on;
-            this.app.deps.saveSettings();
             this.render();
         }, '変更箇所の色分け表示を切り替え');
         this.baseSelect = h('select.sv-select.sv-select--sm', { 'aria-label': '比較対象' });
         this.baseSelect.addEventListener('change', () => {
             this.state.baseRef = this.baseSelect.value;
+            // Choosing what to compare with means the comparison is wanted.
+            this.state.diffOn = true;
+            this.state.editingId = null;
             if (this.baseSelect.value === 'original' || this.baseSelect.value === 'prev') {
                 this.settings.diffBase = this.baseSelect.value;
                 this.app.deps.saveSettings();
@@ -324,7 +326,6 @@ export class EditorView {
         );
         this.viewSelect.value = this.state.viewRef;
         this.diffSwitch.input.checked = this.state.diffOn;
-        this.baseSelect.disabled = !this.state.diffOn;
         this.el.classList.toggle('is-diff', this.state.diffOn);
         this.renderNav();
     }

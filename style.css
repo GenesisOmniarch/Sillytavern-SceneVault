@@ -1060,7 +1060,6 @@
     max-width: 230px;
 }
 
-.sv-editor:not(.is-diff) .sv-tool:has(select[aria-label="比較対象"]),
 .sv-editor:not(.is-diff) .sv-tool__arrow,
 .sv-editor:not(.is-diff) .sv-nav,
 .sv-editor:not(.is-diff) .sv-legend {
