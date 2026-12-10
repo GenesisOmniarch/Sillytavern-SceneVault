@@ -147,7 +147,7 @@ test('tool-delivery empty reasons', () => {
     assert.equal(toolDeliveryEmptyReason(null), null);
     assert.equal(toolDeliveryEmptyReason({ delivered: true, kind: 'complete', seen: true, forced: true }), null);
     assert.equal(toolDeliveryEmptyReason({ delivered: false, kind: null, seen: false, forced: false }), null);
-    assert.match(toolDeliveryEmptyReason({ delivered: false, kind: null, seen: false, forced: true }), /write_reply（tool-delivery 拡張）を呼ばずに/);
+    assert.match(toolDeliveryEmptyReason({ delivered: false, kind: null, seen: false, forced: true }), /write_reply（Tool Delivery 拡張）を呼ばずに/);
     // tool-delivery 0.4.0 sent only { delivered, kind }: no explanation, the usual message is used.
     assert.equal(toolDeliveryEmptyReason({ delivered: false, kind: null }), null);
 });
