@@ -23,6 +23,15 @@ export const VERSION_TYPES = {
 
 export const ROLE_LABELS = { user: 'ユーザー', assistant: 'AI', system: 'システム' };
 
+/**
+ * Whether a chat message is SillyTavern's record of function tool calls
+ * ("Tool calls: …", a system message holding the calls' JSON). It is not
+ * part of the story, so it is never saved into a scene.
+ */
+export function isToolCallRecord(msg) {
+    return Array.isArray(msg?.extra?.tool_invocations);
+}
+
 /** Maps a SillyTavern chat message to a SceneVault role. */
 export function roleOf(msg) {
     if (msg?.is_user) return 'user';
@@ -41,7 +50,7 @@ export function roleOf(msg) {
  * @param {object} p.source            descriptive source info
  */
 export function createSceneFromChat({ chat, indices, title, tags, source }) {
-    const sorted = [...new Set(indices)].filter((i) => chat[i]).sort((a, b) => a - b);
+    const sorted = [...new Set(indices)].filter((i) => chat[i] && !isToolCallRecord(chat[i])).sort((a, b) => a - b);
     if (!sorted.length) throw new Error('メッセージが選択されていません');
     const now = Date.now();
     const texts = {};

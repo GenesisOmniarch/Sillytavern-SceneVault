@@ -1,0 +1,95 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { callModel, toolDeliveryMark, profileUsesChatCompletion } from '../src/ai.js';
+import { createSceneFromChat, isToolCallRecord } from '../src/model.js';
+
+const MESSAGES = [{ role: 'user', content: 'task' }];
+
+function withTd(enabled) {
+    globalThis.ToolDelivery = { apiVersion: 1, requestFlag: 'tool_delivery', version: '0.4.0', acceptsRequests: () => enabled };
+}
+
+/** A SillyTavern context whose services record what they were sent. */
+function fakeSillyTavern({ profileApi = 'openai' } = {}) {
+    const sent = { payload: null, profile: null };
+    const ctx = {
+        mainApi: 'openai',
+        onlineStatus: 'Valid',
+        chatCompletionSettings: { chat_completion_source: 'openai' },
+        getChatCompletionModel: () => 'gpt-test',
+        CONNECT_API_MAP: { openai: { selected: 'openai', source: 'openai' }, koboldcpp: { selected: 'textgenerationwebui', type: 'koboldcpp' } },
+        ChatCompletionService: {
+            async presetToGeneratePayload(_preset, _overridePreset, overridePayload) {
+                return { chat_completion_source: 'openai', temperature: 1, ...overridePayload };
+            },
+            async sendRequest(payload) {
+                sent.payload = payload;
+                return { choices: [{ index: 0, message: { content: 'reply' } }] };
+            },
+        },
+        ConnectionManagerRequestService: {
+            getSupportedProfiles: () => [{ id: 'p1', name: 'P', api: profileApi }],
+            async sendRequest(profileId, messages, maxTokens, custom, overridePayload) {
+                sent.profile = overridePayload;
+                return { choices: [{ index: 0, message: { content: 'reply' } }] };
+            },
+        },
+    };
+    globalThis.SillyTavern = { getContext: () => ctx };
+    return sent;
+}
+
+test('tool-delivery mark: only when the extension accepts requests', () => {
+    delete globalThis.ToolDelivery;
+    assert.equal(toolDeliveryMark(), null);
+    withTd(false);
+    assert.equal(toolDeliveryMark(), null);
+    withTd(true);
+    assert.deepEqual(toolDeliveryMark(), { tool_delivery: { caller: 'SceneVault' } });
+    delete globalThis.ToolDelivery;
+});
+
+test('tool-delivery mark is sent on the current Chat Completion connection', async () => {
+    const sent = fakeSillyTavern();
+    withTd(true);
+    const text = await callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal });
+    assert.equal(text, 'reply');
+    assert.deepEqual(sent.payload.tool_delivery, { caller: 'SceneVault' });
+    assert.deepEqual(sent.payload.messages, MESSAGES);
+    withTd(false);
+    await callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal });
+    assert.ok(!('tool_delivery' in sent.payload), 'no mark when tool-delivery is off');
+    delete globalThis.ToolDelivery;
+});
+
+test('tool-delivery mark is sent through a Chat Completion profile, not a Text Completion one', async () => {
+    withTd(true);
+    let sent = fakeSillyTavern({ profileApi: 'openai' });
+    await callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, profileId: 'p1' });
+    assert.deepEqual(sent.profile.tool_delivery, { caller: 'SceneVault' });
+    sent = fakeSillyTavern({ profileApi: 'koboldcpp' });
+    await callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, profileId: 'p1' });
+    assert.ok(!('tool_delivery' in sent.profile));
+    delete globalThis.ToolDelivery;
+});
+
+test('profile API type follows SillyTavern\'s connection map', () => {
+    fakeSillyTavern({ profileApi: 'koboldcpp' });
+    assert.equal(profileUsesChatCompletion('p1'), false);
+    fakeSillyTavern({ profileApi: 'openai' });
+    assert.equal(profileUsesChatCompletion('p1'), true);
+});
+
+test('tool call records are never saved into a scene', () => {
+    const chat = [
+        { is_user: true, name: 'U', mes: 'hello' },
+        { is_user: false, is_system: true, name: 'System', mes: '<details><summary>Tool calls: roll_dice</summary></details>', extra: { isSmallSys: true, tool_invocations: [{ name: 'roll_dice' }] } },
+        { is_user: false, name: 'C', mes: 'reply' },
+    ];
+    assert.equal(isToolCallRecord(chat[1]), true);
+    assert.equal(isToolCallRecord(chat[2]), false);
+    const { scene, texts } = createSceneFromChat({ chat, indices: [0, 1, 2], title: 'T', tags: [], source: {} });
+    assert.deepEqual(scene.messages.map((m) => m.sourceIndex), [0, 2]);
+    assert.deepEqual(Object.values(texts), ['hello', 'reply']);
+    assert.throws(() => createSceneFromChat({ chat, indices: [1], title: 'T', tags: [], source: {} }));
+});

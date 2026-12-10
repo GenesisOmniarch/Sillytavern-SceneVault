@@ -7,7 +7,7 @@
 
 import { SETTINGS_KEY } from './src/util.js';
 import { SceneStore, ServerFileBackend, BrowserBackend } from './src/storage.js';
-import { createSceneFromChat } from './src/model.js';
+import { createSceneFromChat, isToolCallRecord } from './src/model.js';
 import { DEFAULT_SYSTEM_PROMPT, DEFAULT_AUTO_GUIDE } from './src/ai.js';
 import { SceneVaultApp } from './src/ui/app.js';
 import { ChatSelection } from './src/ui/selection.js';
@@ -15,7 +15,7 @@ import { h, icon, toast, openDialog, tagInput, applyThemeClass } from './src/ui/
 import { formatDate, parseTags, truncate } from './src/util.js';
 import { listProfiles, listPresetNames, PRESET_CURRENT, PRESET_NONE, CONNECTION_CURRENT } from './src/connection.js';
 
-const VERSION = '1.8.2';
+const VERSION = '1.9.0';
 
 const DEFAULT_SETTINGS = Object.freeze({
     storage: 'server',
@@ -201,10 +201,16 @@ function sourceInfo() {
     };
 }
 
-async function saveSelection(indices) {
+async function saveSelection(selected) {
     await ready();
     const c = ctx();
     const chat = c.chat;
+    // Tool call records ("Tool calls: …") are not part of the story.
+    const indices = selected.filter((i) => chat[i] && !isToolCallRecord(chat[i]));
+    if (!indices.length) {
+        toast('warning', '保存できるメッセージが選択されていません。');
+        return false;
+    }
     const src = sourceInfo();
     const firstAi = indices.map((i) => chat[i]).find((m) => m && !m.is_user) ?? chat[indices[0]];
     const snippet = truncate(String(firstAi?.mes ?? '').replace(/[*_#>`~]/g, '').replace(/\s+/g, ' ').trim(), 24);

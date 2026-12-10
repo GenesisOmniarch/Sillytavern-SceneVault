@@ -5,7 +5,7 @@
 
 import { h, icon, button, iconButton, toggleSwitch, segmented, toast, confirmDialog, openDialog, openPopover, closePopover, openMenu, checkControl } from './dom.js';
 import { computeHunks, revertHunk } from '../diff.js';
-import { buildPrompt, splitBatches, callModel, reasoningPayload, presetReasoningEffort, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, continuationMessages, GenerationCancelled } from '../ai.js';
+import { buildPrompt, splitBatches, callModel, reasoningPayload, presetReasoningEffort, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, continuationMessages, toolDeliveryMark, profileUsesChatCompletion, GenerationCancelled } from '../ai.js';
 import { EditApplier, EditStream, explainNoEdits, parseEdits, serializeEdits } from '../edits.js';
 import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
 import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData, describeRoute, listProfiles, CONNECTION_CURRENT, PRESET_CURRENT } from '../connection.js';
@@ -2018,9 +2018,8 @@ export class EditorView {
         const responseLength = pickResponseLength(Number(this.settings.responseLength) || 0);
         const profileId = this.activeProfileId();
         const ctx = globalThis.SillyTavern.getContext();
-        const usesChatCompletion = profileId
-            ? (listProfiles().find((p) => p.id === profileId)?.api ?? 'openai') !== 'textgenerationwebui'
-            : ctx.mainApi === 'openai';
+        // A profile's api is a connection name (openai, claude, koboldcpp, ooba…), mapped to its API type by SillyTavern.
+        const usesChatCompletion = profileId ? profileUsesChatCompletion(profileId) : ctx.mainApi === 'openai';
         const preset = usesChatCompletion ? resolvePreset(this.settings.preset, profileId) : null;
         const markers = preset ? await gatherMarkerData(this.scene) : null;
         const layout = this.settings.promptLayout || 'standard';
@@ -2036,7 +2035,9 @@ export class EditorView {
         const source = profileId ? (listProfiles().find((p) => p.id === profileId)?.api || '') : (ctx.chatCompletionSettings?.chat_completion_source || '');
         const includeBody = preset?.data?.custom_include_body ?? ctx.chatCompletionSettings?.custom_include_body ?? '';
         const extraPayload = await reasoningPayload(effort, { source, includeBody });
-        return { messages, profileId, stream, presetData, responseLength, presetName: preset?.name ?? null, promptTexts: regex.texts, regexChanged: regex.changedIds.length, extraPayload, reasoningEffort: effort, presetEffort, source, presetLive: Boolean(preset?.live), livePreset: Boolean(preset?.live) && (!profileId || source === ctx.chatCompletionSettings?.chat_completion_source) };
+        // Reply through the tool-delivery extension's write_reply (Chat Completion only).
+        const toolDelivery = usesChatCompletion && Boolean(toolDeliveryMark());
+        return { messages, profileId, stream, presetData, responseLength, presetName: preset?.name ?? null, toolDelivery, promptTexts: regex.texts, regexChanged: regex.changedIds.length, extraPayload, reasoningEffort: effort, presetEffort, source, presetLive: Boolean(preset?.live), livePreset: Boolean(preset?.live) && (!profileId || source === ctx.chatCompletionSettings?.chat_completion_source) };
     }
 
     /** Shows the messages that would be sent for the current settings. */
@@ -2064,7 +2065,8 @@ export class EditorView {
                     `${req.messages.length}件のメッセージ · 約${total.toLocaleString()}文字 · ${req.stream ? 'ストリーミング' : '一括受信'}`,
                     ` · 正規表現 ${this.settings.applyRegex === false ? 'オフ' : `適用（${req.regexChanged}件のメッセージに作用）`}`,
                     req.presetName ? ` · プリセット「${req.presetName}」${req.presetLive ? '（SillyTavern で開いている現在の内容）' : '（保存済みの内容）'}` : ' · プリセットなし',
-                    req.presetEffort ? ` · 推論の強さ（プリセット）: ${req.presetEffort}${req.source === 'custom' && req.reasoningEffort ? ` → reasoning_effort: ${req.reasoningEffort} を送信` : ''}` : ''),
+                    req.presetEffort ? ` · 推論の強さ（プリセット）: ${req.presetEffort}${req.source === 'custom' && req.reasoningEffort ? ` → reasoning_effort: ${req.reasoningEffort} を送信` : ''}` : '',
+                    req.toolDelivery ? ' · tool-delivery 拡張の write_reply で受け取り（Function calling が有効な接続のみ）' : ''),
                 ...req.messages.map((m) => h('details.sv-preview-req__msg', null,
                     h('summary', null, h('span.sv-badge', null, m.role), ` ${truncate(m.content.replace(/\s+/g, ' '), 80)}`),
                     h('pre.sv-preview-req__text', null, m.content))),
@@ -2182,6 +2184,7 @@ export class EditorView {
             `reverse proxy: ${cc.reverse_proxy ? 'yes' : 'no'} / post-processing: ${cc.custom_prompt_post_processing || 'none'}`,
             `profile: ${req.profileId ? 'yes' : 'no'} / preset: ${req.presetName ?? 'none'} / layout: ${this.settings.promptLayout || 'standard'}`,
             `batch: ${this.batchBudget() || 'none'} chars / scene format: ${this.settings.sceneFormat || 'history'} / regex: ${this.settings.applyRegex === false ? 'off' : `on (${req.regexChanged ?? 0} msgs changed)`} / stream: ${req.stream ? 'on' : 'off'} / response length: ${req.responseLength ?? 'preset'} / notify extensions: ${this.settings.notifyExtensions ? 'on' : 'off'}`,
+            `tool delivery: ${req.toolDelivery ? `on (tool-delivery ${globalThis.ToolDelivery?.version ?? '?'})` : 'off'}`,
             `messages: ${(req.messages ?? []).map((m) => `${m.role}(${m.content.length})`).join(' → ')}`,
             `error: ${r.message}`,
             `reasoning effort: preset ${req.presetEffort || '-'} → ${req.reasoningEffort || 'not sent'}${req.extraPayload && Object.keys(req.extraPayload).length ? ` (${Object.keys(req.extraPayload).join(', ')})` : ''}`,

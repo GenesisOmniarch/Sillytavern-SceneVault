@@ -408,6 +408,38 @@ async function livePresetPayload(ctx) {
     }
 }
 
+/**
+ * Asks the Sillytavern-tool-delivery-extension (if installed and enabled) to
+ * deliver the reply through its write_reply function, like a chat reply.
+ * It adds the tool and tool_choice by its own settings, takes the reply out
+ * of the call and hands it back as plain text; it sends the request as it is
+ * when function calling is off for the connection.
+ * @returns {Record<string, {caller: string}>|null} the mark to put into Chat Completion request data
+ */
+export function toolDeliveryMark() {
+    try {
+        const td = globalThis.ToolDelivery;
+        if (Number(td?.apiVersion) >= 1 && typeof td.acceptsRequests === 'function' && td.acceptsRequests()) {
+            return { [td.requestFlag || 'tool_delivery']: { caller: 'SceneVault' } };
+        }
+    } catch (err) {
+        console.warn('[SceneVault] tool-delivery check failed', err);
+    }
+    return null;
+}
+
+/** Whether a Connection Manager profile uses Chat Completion. */
+export function profileUsesChatCompletion(profileId) {
+    try {
+        const ctx = globalThis.SillyTavern?.getContext?.();
+        const profile = ctx?.ConnectionManagerRequestService?.getSupportedProfiles?.().find((p) => p.id === profileId);
+        const selected = ctx?.CONNECT_API_MAP?.[profile?.api]?.selected;
+        return selected ? selected === 'openai' : profile?.api !== 'textgenerationwebui';
+    } catch {
+        return false;
+    }
+}
+
 /** Whether ST's own streaming setting is on for Chat Completion. */
 export function streamingDefault() {
     try {
@@ -452,7 +484,8 @@ export async function callModel({ messages, responseLength, signal, profileId = 
         try {
             // The profile's preset is open in SillyTavern: its current settings win over the saved file.
             const live = livePreset ? await livePresetPayload(ctx) : {};
-            const result = await svc.sendRequest(profileId, messages, length ?? undefined, { stream, signal, extractData: stream, includePreset: true }, { ...live, ...extraPayload });
+            const delivery = profileUsesChatCompletion(profileId) ? toolDeliveryMark() : null;
+            const result = await svc.sendRequest(profileId, messages, length ?? undefined, { stream, signal, extractData: stream, includePreset: true }, { ...live, ...extraPayload, ...delivery });
             return await readStream(result, signal, onProgress, stallMs);
         } catch (err) {
             throw wrap(err);
@@ -467,7 +500,7 @@ export async function callModel({ messages, responseLength, signal, profileId = 
     const ccs = ctx.ChatCompletionService;
     if (ctx.mainApi === 'openai' && typeof ccs?.presetToGeneratePayload === 'function' && typeof ccs?.sendRequest === 'function' && typeof ctx.getChatCompletionModel === 'function') {
         try {
-            const override = { ...extraPayload, messages, model: ctx.getChatCompletionModel(ctx.chatCompletionSettings), stream };
+            const override = { ...extraPayload, ...toolDeliveryMark(), messages, model: ctx.getChatCompletionModel(ctx.chatCompletionSettings), stream };
             if (length) override.max_tokens = length;
             const payload = await ccs.presetToGeneratePayload(samplingOnly(presetData), {}, override);
             const types = ctx.eventTypes ?? ctx.event_types;

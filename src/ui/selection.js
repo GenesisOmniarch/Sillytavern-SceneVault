@@ -7,6 +7,7 @@
  */
 
 import { h, button, toast, stopKeyLeaks, checkControl } from './dom.js';
+import { isToolCallRecord } from '../model.js';
 
 export class ChatSelection {
     /**
@@ -26,6 +27,16 @@ export class ChatSelection {
         return globalThis.SillyTavern.getContext().chat ?? [];
     }
 
+    /** Messages that can be saved: everything except tool call records. */
+    selectable(i) {
+        const msg = this.chat[i];
+        return Boolean(msg) && !isToolCallRecord(msg);
+    }
+
+    selectableIndices() {
+        return this.chat.map((_, i) => i).filter((i) => this.selectable(i));
+    }
+
     start() {
         if (this.active) {
             this.bar?.querySelector('.sv-selbar__save')?.focus();
@@ -41,7 +52,7 @@ export class ChatSelection {
             return;
         }
         this.active = true;
-        this.selected = new Set(this.chat.map((_, i) => i));
+        this.selected = new Set(this.selectableIndices());
         this.known = this.chat.length;
         this.lastClicked = null;
         document.body.classList.add('sv-selecting');
@@ -71,7 +82,7 @@ export class ChatSelection {
         if (!this.active) return;
         const len = this.chat.length;
         // Newly arrived messages follow the "selected by default" rule.
-        for (let i = this.known; i < len; i++) this.selected.add(i);
+        for (let i = this.known; i < len; i++) if (this.selectable(i)) this.selected.add(i);
         for (const i of [...this.selected]) if (i >= len) this.selected.delete(i);
         this.known = len;
         this.decorateAll();
@@ -86,6 +97,13 @@ export class ChatSelection {
         const idx = Number(mes.getAttribute('mesid'));
         if (!Number.isInteger(idx)) return;
         let box = mes.querySelector(':scope > .sv-mes-check');
+        if (!this.selectable(idx)) {
+            // Tool call records have no checkbox: they are never saved.
+            box?.remove();
+            this.selected.delete(idx);
+            mes.classList.remove('sv-mes-selected');
+            return;
+        }
         if (!box) {
             box = checkControl({
                 className: 'sv-mes-check',
@@ -105,7 +123,7 @@ export class ChatSelection {
         if (shift && this.lastClicked !== null && this.lastClicked !== idx) {
             const [a, b] = [Math.min(this.lastClicked, idx), Math.max(this.lastClicked, idx)];
             for (let i = a; i <= b; i++) {
-                if (checked) this.selected.add(i);
+                if (checked && this.selectable(i)) this.selected.add(i);
                 else this.selected.delete(i);
             }
         } else if (checked) {
@@ -119,16 +137,16 @@ export class ChatSelection {
     }
 
     setAll(on) {
-        this.selected = on ? new Set(this.chat.map((_, i) => i)) : new Set();
+        this.selected = on ? new Set(this.selectableIndices()) : new Set();
         this.decorateAll();
         this.updateBar();
     }
 
     invert() {
         const next = new Set();
-        this.chat.forEach((_, i) => {
+        for (const i of this.selectableIndices()) {
             if (!this.selected.has(i)) next.add(i);
-        });
+        }
         this.selected = next;
         this.decorateAll();
         this.updateBar();
@@ -149,7 +167,7 @@ export class ChatSelection {
         if (mode === 'only') this.selected = new Set();
         for (let i = a; i <= b; i++) {
             if (mode === 'remove') this.selected.delete(i);
-            else this.selected.add(i);
+            else if (this.selectable(i)) this.selected.add(i);
         }
         this.decorateAll();
         this.updateBar();
@@ -213,6 +231,8 @@ export class ChatSelection {
         const rendered = new Set([...document.querySelectorAll('#chat .mes[mesid]')].map((el) => Number(el.getAttribute('mesid'))));
         const hiddenSelected = [...this.selected].filter((i) => !rendered.has(i)).length;
         const tips = ['チェックで選択／Shift+クリックで範囲選択。保存時は元の順序が維持され、チャット自体は変更されません。'];
+        const toolRecords = len - this.selectableIndices().length;
+        if (toolRecords) tips.push(`ツール呼び出しの記録（Tool calls）${toolRecords} 件は物語の本文ではないため、選択・保存の対象外です。`);
         if (hiddenSelected) tips.push(`画面に読み込まれていない ${hiddenSelected} 件も選択中です（「範囲」で調整できます）。`);
         this.hidden.textContent = tips.join(' ');
     }
