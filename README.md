@@ -58,13 +58,14 @@ SillyTavern の会話履歴からお気に入りのシーンを切り出して�
 
 ## Tool Delivery 拡張との併用
 
-[Tool Delivery](https://github.com/GenesisOmniarch/Sillytavern-Tool-Delivery)（0.4.1 以降を推奨。0.4.0 でも動きます）を入れていると、AI推敲の返答も通常のチャットと同じく `write_reply` 関数で受け取ります。SceneVault 側の設定は不要です。
+[Tool Delivery](https://github.com/GenesisOmniarch/Sillytavern-Tool-Delivery)（0.5.1 以降を推奨。0.4.0 以降で動きます）を入れていると、AI推敲の返答も通常のチャットと同じく `write_reply` 関数で受け取ります。SceneVault 側の設定は不要です。
 
 - Tool Delivery の設定（有効／無効・呼び出しの強制・途中で切れた返答の救済）がそのまま推敲にも効きます。
 - 推敲が使う接続（現在の接続、または接続プロファイル）が Chat Completion で、「Enable function calling」が有効な場合に使われます。それ以外は今までどおり通常のテキストで受け取ります。
 - **SillyTavern のメインの API（API 接続画面で選んでいる API）が Text Completion のときは使われません。** 推敲に Chat Completion の接続プロファイルを選んでいても同じです（SillyTavern が function calling を使えるかを、メインの API で判定するため）。Tool Delivery を通したいときは、メインの API を Chat Completion にしてください。
 - Tool Delivery を通すストリーミングでは、「90秒以上データが届かなければ接続切れとみなす」判定をしません。Gemini などは write_reply の本文を最後にまとめて送ってくるため、正常でも長く何も届かないことがあるからです。また Gemini では、本文がまとめて届くまで推敲の途中経過（修正の反映）は表示されません。
 - 応答が途中で切れて write_reply から本文を取り出せなかったときは、その理由（途中で切れた／関数が呼ばれなかった）を表示します。
+- Tool Delivery 0.5.0 以降の「確認・やり直し」は推敲にも効きます。接続先が関数呼び出しの強制を無視する場合（Kie.ai など）でも、write_reply が返ってこなかった応答は推敲に使われず、Tool Delivery が自動で送り直します。送り直しを待つ間、推敲の途中経過は表示されません。
 - モデルが関数を使わずに通常のテキストで返した場合も、そのまま推敲の結果として読み取ります。
 - 推敲の結果がチャットに書き込まれることはありません。
 - 使われるかどうかは「送信内容を確認」と、失敗時の診断情報（`tool delivery: on/off`）で確認できます。結果は Tool Delivery のデバッグログに `request from SceneVault` として記録されます。

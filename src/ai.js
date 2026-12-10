@@ -255,7 +255,7 @@ export function toolDeliveryEmptyReason(status) {
         return 'AIの応答（Tool Delivery 拡張の write_reply）が途中で途切れたため、本文を取り出せませんでした。応答トークン数の上限に達したか、接続が切れた可能性があります。Tool Delivery 拡張の「途中で切れた返答を救済する」をオンにすると、途切れる前までの部分を受け取れます。';
     }
     if (status.forced) {
-        return 'AIが write_reply（Tool Delivery 拡張）を呼ばずに、空の応答を返しました。安全フィルター等でブロックされたか、接続先が関数呼び出しの強制に対応していない可能性があります。Tool Delivery 拡張の「呼び出しの強制」を変えるか、無効にして再実行してください。';
+        return 'AIが write_reply（Tool Delivery 拡張）を呼ばずに、空の応答を返しました。安全フィルター等でブロックされたか、接続先が関数呼び出しの強制に対応していない可能性があります。再実行するか、Tool Delivery 拡張（0.5.0 以降）の「呼び出しが返らなければ送り直す」をオンにして「送り直す上限回数」を増やしてください。';
     }
     return null;
 }
