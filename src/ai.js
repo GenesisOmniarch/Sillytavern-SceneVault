@@ -244,21 +244,41 @@ export class StreamStalledError extends Error {
 const STALLED = Symbol('stalled');
 
 /**
+ * Why a reply that went through tool-delivery's write_reply has no text, or
+ * null when tool-delivery has no explanation (it was not used, or nothing
+ * points at the call).
+ * @param {{delivered?: boolean, seen?: boolean, forced?: boolean}|null|undefined} status
+ */
+export function toolDeliveryEmptyReason(status) {
+    if (!status || typeof status !== 'object' || status.delivered) return null;
+    if (status.seen) {
+        return 'AIの応答（tool-delivery 拡張の write_reply）が途中で途切れたため、本文を取り出せませんでした。応答トークン数の上限に達したか、接続が切れた可能性があります。tool-delivery 拡張の「途中で切れた返答を救済する」をオンにすると、途切れる前までの部分を受け取れます。';
+    }
+    if (status.forced) {
+        return 'AIが write_reply（tool-delivery 拡張）を呼ばずに、空の応答を返しました。安全フィルター等でブロックされたか、接続先が関数呼び出しの強制に対応していない可能性があります。tool-delivery 拡張の「呼び出しの強制」を変えるか、無効にして再実行してください。';
+    }
+    return null;
+}
+
+/**
  * Reads a streamed response (ST's generator function) to the end.
  * stallMs: once data has started to arrive, give up when nothing more comes
  * for this long (SillyTavern keeps a dropped upstream connection open).
+ * Not used for a stream read by tool-delivery: write_reply's text can come
+ * in one piece at the end (Gemini), after a long silence.
  */
 async function readStream(result, signal, onProgress, stallMs = 0) {
     if (typeof result !== 'function') return readJson(result);
     let text = '';
     let reasoning = '';
     let started = false;
+    let delivery = null;
     const gen = result();
     const it = typeof gen?.[Symbol.asyncIterator] === 'function' ? gen[Symbol.asyncIterator]() : gen;
     for (;;) {
         const next = it.next();
         let timer;
-        const r = started && stallMs > 0
+        const r = started && stallMs > 0 && !delivery
             ? await Promise.race([next, new Promise((res) => (timer = setTimeout(() => res(STALLED), stallMs)))])
             : await next;
         clearTimeout(timer);
@@ -270,6 +290,7 @@ async function readStream(result, signal, onProgress, stallMs = 0) {
         if (signal?.aborted) throw new GenerationCancelled();
         started = true;
         const chunk = r.value;
+        if (chunk?.toolDelivery && typeof chunk.toolDelivery === 'object') delivery = chunk.toolDelivery;
         text = typeof chunk === 'string' ? chunk : chunk?.text ?? text;
         if (typeof chunk?.state?.reasoning === 'string') reasoning = chunk.state.reasoning;
         onProgress?.(text, { reasoning: reasoning.length, reasoningText: reasoning });
@@ -277,6 +298,8 @@ async function readStream(result, signal, onProgress, stallMs = 0) {
     // Some proxies stream the whole answer in the reasoning field.
     if (!text.trim() && /<(edit|revised)\b|<done\s*\/?>/i.test(reasoning)) return reasoning;
     if (!text.trim()) {
+        const why = toolDeliveryEmptyReason(delivery);
+        if (why) throw new EmptyResponseError(why, '');
         throw new EmptyResponseError('AIの応答が空でした（ストリーミング）。安全フィルター等でブロックされた可能性があります。SceneVault の設定でストリーミングを「オフ」にして再実行すると、ブロックの理由が表示されます。', '');
     }
     return text;
@@ -318,6 +341,14 @@ function readJson(data) {
     if (text.trim()) return text;
     // Some proxies put everything into the reasoning field.
     if (/<(revised|edit)\b/i.test(reasoning)) return reasoning;
+    const delivered = toolDeliveryEmptyReason(data?.tool_delivery);
+    if (delivered) throw new EmptyResponseError(delivered, (() => {
+        try {
+            return JSON.stringify(data, null, 2).slice(0, 20000);
+        } catch {
+            return '';
+        }
+    })());
 
     const reasons = [
         choice.finish_reason, choice.native_finish_reason,

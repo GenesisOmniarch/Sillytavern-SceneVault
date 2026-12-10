@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { callModel, toolDeliveryMark, profileUsesChatCompletion } from '../src/ai.js';
+import { callModel, toolDeliveryMark, profileUsesChatCompletion, toolDeliveryEmptyReason, EmptyResponseError, StreamStalledError } from '../src/ai.js';
 import { createSceneFromChat, isToolCallRecord } from '../src/model.js';
 
 const MESSAGES = [{ role: 'user', content: 'task' }];
@@ -10,7 +10,7 @@ function withTd(enabled) {
 }
 
 /** A SillyTavern context whose services record what they were sent. */
-function fakeSillyTavern({ profileApi = 'openai' } = {}) {
+function fakeSillyTavern({ profileApi = 'openai', reply = null } = {}) {
     const sent = { payload: null, profile: null };
     const ctx = {
         mainApi: 'openai',
@@ -24,7 +24,7 @@ function fakeSillyTavern({ profileApi = 'openai' } = {}) {
             },
             async sendRequest(payload) {
                 sent.payload = payload;
-                return { choices: [{ index: 0, message: { content: 'reply' } }] };
+                return reply ? reply() : { choices: [{ index: 0, message: { content: 'reply' } }] };
             },
         },
         ConnectionManagerRequestService: {
@@ -92,4 +92,62 @@ test('tool call records are never saved into a scene', () => {
     assert.deepEqual(scene.messages.map((m) => m.sourceIndex), [0, 2]);
     assert.deepEqual(Object.values(texts), ['hello', 'reply']);
     assert.throws(() => createSceneFromChat({ chat, indices: [1], title: 'T', tags: [], source: {} }));
+});
+
+const delay = (ms) => new Promise((res) => setTimeout(res, ms));
+
+/** A streamed result as ChatCompletionService.sendRequest returns it. */
+function streamOf(steps) {
+    return () => async function* () {
+        for (const step of steps) {
+            if (step.wait) await delay(step.wait);
+            yield step.chunk;
+        }
+    };
+}
+
+test('no stall check on a stream read by tool-delivery', async () => {
+    const status = { delivered: false, kind: null, seen: false, forced: true };
+    const done = { delivered: true, kind: 'complete', seen: true, forced: true };
+    fakeSillyTavern({ reply: streamOf([
+        { chunk: { text: '', state: { reasoning: 'thinking' }, toolDelivery: status } },
+        { wait: 80, chunk: { text: 'whole reply', state: { reasoning: 'thinking' }, toolDelivery: done } },
+    ]) });
+    const text = await callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, stream: true, stallMs: 20 });
+    assert.equal(text, 'whole reply');
+});
+
+test('the stall check still works without tool-delivery', async () => {
+    fakeSillyTavern({ reply: streamOf([
+        { chunk: { text: 'a', state: {} } },
+        { wait: 80, chunk: { text: 'ab', state: {} } },
+    ]) });
+    await assert.rejects(
+        callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, stream: true, stallMs: 20 }),
+        (err) => err instanceof StreamStalledError,
+    );
+});
+
+test('empty reply through tool-delivery: the real reason is shown', async () => {
+    const cutOff = { delivered: false, kind: null, seen: true, forced: true };
+    fakeSillyTavern({ reply: streamOf([{ chunk: { text: '', state: {}, toolDelivery: cutOff } }]) });
+    await assert.rejects(
+        callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, stream: true }),
+        (err) => err instanceof EmptyResponseError && /途中で途切れた/.test(err.message) && !/安全フィルター/.test(err.message),
+    );
+    // Non-streaming: the status comes on the response.
+    fakeSillyTavern({ reply: () => ({ choices: [{ index: 0, message: { content: '' } }], tool_delivery: cutOff }) });
+    await assert.rejects(
+        callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal }),
+        (err) => err instanceof EmptyResponseError && /途中で途切れた/.test(err.message),
+    );
+});
+
+test('tool-delivery empty reasons', () => {
+    assert.equal(toolDeliveryEmptyReason(null), null);
+    assert.equal(toolDeliveryEmptyReason({ delivered: true, kind: 'complete', seen: true, forced: true }), null);
+    assert.equal(toolDeliveryEmptyReason({ delivered: false, kind: null, seen: false, forced: false }), null);
+    assert.match(toolDeliveryEmptyReason({ delivered: false, kind: null, seen: false, forced: true }), /write_reply（tool-delivery 拡張）を呼ばずに/);
+    // tool-delivery 0.4.0 sent only { delivered, kind }: no explanation, the usual message is used.
+    assert.equal(toolDeliveryEmptyReason({ delivered: false, kind: null }), null);
 });
