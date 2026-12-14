@@ -524,7 +524,7 @@ export function explainNoEdits(raw) {
         if (/<(think|thinking|reasoning)>/i.test(text) && !/<\/(think|thinking|reasoning)\s*>/i.test(text)) {
             return `AIの応答（${len}）が推論（<think>）のまま終わり、修正（<edit>）が書かれませんでした。`;
         }
-        return `AIの応答（${len}）に修正（<edit>…</edit>）が一つも含まれていませんでした。プリセットの指示（文章の書式など）が優先され、指定の形式が無視された可能性があります。`;
+        return `AIの応答（${len}）に修正（<edit>…</edit>）が一つも含まれていませんでした。`;
     }
     if (!/<before\s*>/i.test(text) || !/<after\s*>|<after\s*\/>/i.test(text)) {
         return `AIの応答（${len}）に <edit> が${opens}個ありましたが、<before>…</before> と <after>…</after> の形になっていませんでした。`;
