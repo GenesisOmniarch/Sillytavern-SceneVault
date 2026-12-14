@@ -58,7 +58,7 @@ SillyTavern の会話履歴からお気に入りのシーンを切り出して�
 
 ## Tool Delivery 拡張との併用
 
-[Tool Delivery](https://github.com/GenesisOmniarch/Sillytavern-Tool-Delivery)（0.5.5 以降を推奨。0.4.0 以降で動きます）を入れていると、AI推敲の返答も通常のチャットと同じく `write_reply` 関数で受け取ります。SceneVault 側の設定は不要です。
+[Tool Delivery](https://github.com/GenesisOmniarch/Sillytavern-Tool-Delivery)（0.5.6 以降を推奨。0.4.0 以降で動きます）を入れていると、AI推敲の返答も通常のチャットと同じく `write_reply` 関数で受け取ります。SceneVault 側の設定は不要です。
 
 - Tool Delivery の設定（有効／無効・呼び出しの強制・途中で切れた返答の救済）がそのまま推敲にも効きます。
 - 推敲が使う接続（現在の接続、または接続プロファイル）が Chat Completion で、「Enable function calling」が有効な場合に使われます。それ以外は今までどおり通常のテキストで受け取ります。
@@ -70,6 +70,7 @@ SillyTavern の会話履歴からお気に入りのシーンを切り出して�
 - モデルが関数を使わずに通常のテキストで返した場合も、そのまま推敲の結果として読み取ります。
 - 推敲の結果がチャットに書き込まれることはありません。
 - 接続プロファイルで推敲するとき、Tool Delivery 0.5.3 以前は write_reply を付けずに送っていました（デバッグログに `sent without write_reply (function calling is off or not supported for this connection)`）。プロファイルが「Prompt Post-Processing: None」を `none` という値で保存し、SillyTavern の判定がそれを None と認めないためです。Tool Delivery 0.5.4 で直っています。応答が空で終わったときは、Tool Delivery（0.5.4 以降）が write_reply を付けなかった理由がエラーメッセージに表示されます。Tool Delivery 0.5.5 以降では、確認・やり直しが上限で諦めたときに、各回に接続先が返した結果（終了理由 `content_filter` などやエラー、トークン数）も表示されます。
+- Tool Delivery 0.5.6 以降は、推敲の依頼の最後に「返答全体を write_reply の呼び出し1回で返す」という指示を足して送ります（「送信内容を確認」には表示されません）。Kie.ai などは呼び出しの強制を無視するため、この指示がないとモデルが文章で答え、`content_filter` などで止まることがあります。
 - 使われるかどうかは「送信内容を確認」と、失敗時の診断情報（`tool delivery: on/off`）で確認できます。結果は Tool Delivery のデバッグログに `request from SceneVault` として記録されます。
 
 ## 安全性とデータ保護
