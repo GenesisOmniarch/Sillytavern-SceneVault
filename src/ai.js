@@ -5,7 +5,7 @@
  */
 
 import { normalizeForMatch } from './util.js';
-import { restoreRegexed } from './regex.js';
+import { restoreRegexed, mapRawRange } from './regex.js';
 
 export const DEFAULT_SYSTEM_PROMPT = `あなたは熟練した小説・ロールプレイ文章の編集者です。ユーザーとAIキャラクターのやり取りから切り出された「シーン」を推敲します。
 
@@ -208,12 +208,26 @@ export function cutPoints(text, budget) {
     return cuts.filter((c, i, a) => c > 0 && a.indexOf(c) === i);
 }
 
+/** A position in the text as sent, in the raw text. */
+function toRawPoint(raw, sent, p) {
+    if (raw === sent || p === 0) return p;
+    if (p >= sent.length) return raw.length;
+    return mapRawRange(sent, raw, p, p)[0];
+}
+
+/** Length of a raw range in the text as sent. */
+function sentLength(raw, sent, start, end) {
+    if (raw === sent) return end - start;
+    const [a, b] = mapRawRange(raw, sent, start, end);
+    return b - a;
+}
+
 /**
  * Like splitBatches, but a message longer than the budget is refined in
  * several requests, one piece (cut at line breaks) at a time.
  * @returns {{batches: string[][], parts: Array<{id:string,start:number,end:number,index:number,count:number}|null>}}
  */
-export function planBatches(targetIds, texts, budget) {
+export function planBatches(targetIds, texts, budget, sent = null) {
     const batches = [];
     const parts = [];
     if (!(budget > 0)) {
@@ -233,16 +247,19 @@ export function planBatches(targetIds, texts, budget) {
         size = 0;
     };
     for (const id of targetIds) {
-        const text = texts[id] ?? '';
+        // Sizes are those of the text as sent (after regex); pieces are kept in the raw text.
+        const raw = texts[id] ?? '';
+        const text = sent?.[id] ?? raw;
         const len = text.length;
         if (len > budget) {
-            const cuts = cutPoints(text, budget);
+            const cuts = cutPoints(text, budget).map((c) => toRawPoint(raw, text, c));
             if (cuts.length > 1) {
                 flush();
                 let start = 0;
-                cuts.forEach((end, index) => {
+                const ends = cuts.filter((c, i) => c > 0 && (i === 0 || c > cuts[i - 1]));
+                ends.forEach((end, index) => {
                     batches.push([id]);
-                    parts.push({ id, start, end, index, count: cuts.length });
+                    parts.push({ id, start, end, index, count: ends.length });
                     start = end;
                 });
                 continue;
@@ -278,7 +295,7 @@ function commonSuffixLength(a, b) {
  * @param {number} p.budget
  * @returns {{batches: string[][], parts: Array<object|null>, chars: number}} the batches from batchIndex on
  */
-export function replanRemaining({ batches, parts, batchIndex, hasEdits, head, draft, budget }) {
+export function replanRemaining({ batches, parts, batchIndex, hasEdits, head, draft, budget, sent = null }) {
     const segs = [];
     const len = (id) => (head[id] ?? '').length;
     const done = (id, start, end) => {
@@ -332,22 +349,32 @@ export function replanRemaining({ batches, parts, batchIndex, hasEdits, head, dr
         size = 0;
     };
     for (const s of merged) {
-        out.chars += s.end - s.start;
+        const raw = head[s.id] ?? '';
+        const shown = sent?.[s.id] ?? raw;
+        // Sizes are those of the text as sent (after regex).
+        const size1 = sentLength(raw, shown, s.start, s.end);
+        out.chars += size1;
         const whole = s.start === 0 && s.end === len(s.id);
-        if (whole && !(budget > 0 && s.end > budget)) {
-            if (budget > 0 && group.length && size + s.end > budget) flush();
+        if (whole && !(budget > 0 && size1 > budget)) {
+            if (budget > 0 && group.length && size + size1 > budget) flush();
             group.push(s.id);
-            size += s.end;
+            size += size1;
             continue;
         }
         flush();
-        const text = (head[s.id] ?? '').slice(s.start, s.end);
-        const cuts = budget > 0 ? cutPoints(text, budget) : [text.length];
+        let ends;
+        if (budget > 0) {
+            const [a, b] = raw === shown ? [s.start, s.end] : mapRawRange(raw, shown, s.start, s.end);
+            ends = cutPoints(shown.slice(a, b), budget).map((c) => (a + c >= b ? s.end : Math.max(s.start, Math.min(s.end, toRawPoint(raw, shown, a + c)))));
+        } else {
+            ends = [s.end];
+        }
+        ends = ends.filter((e, i) => e > s.start && (i === 0 || e > ends[i - 1]));
         let from = s.start;
-        cuts.forEach((c, index) => {
+        ends.forEach((end, index) => {
             out.batches.push([s.id]);
-            out.parts.push({ id: s.id, start: from, end: s.start + c, index, count: cuts.length });
-            from = s.start + c;
+            out.parts.push({ id: s.id, start: from, end, index, count: ends.length });
+            from = end;
         });
     }
     flush();

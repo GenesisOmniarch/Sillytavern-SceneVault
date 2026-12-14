@@ -218,3 +218,18 @@ test('with a range, a repeated sentence is taken from inside it', () => {
     assert.equal(ap.add({ num: 1, before: '同じ文。', after: '違う文。', reason: '' }).ok, true);
     assert.equal(ap.texts().texts.a, '同じ文。\n違う文。');
 });
+
+test('the text the AI writes goes through the output regex; the rest of the message does not', () => {
+    const scene = { messages: [{ id: 'a' }] };
+    const text = '彼は……と言った。\n彼女は…笑った。';
+    const outputRegex = (id, t) => t.replace(/……/g, '…');
+    const ap = new EditApplier({ scene, rawTexts: { a: text }, targetIds: ['a'], outputRegex });
+    assert.equal(ap.add({ num: 1, before: '彼は……と言った。', after: '彼は……そう言った。', reason: '' }).ok, true);
+    assert.equal(ap.texts().texts.a, '彼は…そう言った。\n彼女は…笑った。');
+    assert.equal(ap.accepted[0].after, '彼は…そう言った。');
+    // A continuation repeating the same edit is recognised as already applied.
+    assert.equal(ap.add({ num: 1, before: '彼は……と言った。', after: '彼は……そう言った。', reason: '' }).repeated, true);
+    // An edit the regex turns back into the original is not a change.
+    assert.equal(ap.add({ num: 1, before: '彼女は…笑った。', after: '彼女は……笑った。', reason: '' }).ok, false);
+    assert.equal(ap.texts().texts.a, '彼は…そう言った。\n彼女は…笑った。');
+});

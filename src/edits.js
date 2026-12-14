@@ -260,9 +260,11 @@ export class EditApplier {
      * @param {Record<string,string>|null} [p.sentTexts] the same texts as sent
      * @param {string[]} p.targetIds
      * @param {Record<string,[number,number]>|null} [p.ranges] per message, the only part (in the sent text) edits may change
+     * @param {((messageId: string, text: string) => string)|null} [p.outputRegex] run on the text the AI writes (<after>)
      */
-    constructor({ scene, rawTexts, sentTexts = null, targetIds, ranges = null }) {
+    constructor({ scene, rawTexts, sentTexts = null, targetIds, ranges = null, outputRegex = null }) {
         this.scene = scene;
+        this.outputRegex = outputRegex;
         this.ranges = ranges ?? {};
         this.rawTexts = rawTexts;
         this.sentTexts = sentTexts ?? rawTexts;
@@ -331,6 +333,24 @@ export class EditApplier {
         if (edit.before === edit.after) return reject(null);
         const shown = edit.before.length > 40 ? `${edit.before.slice(0, 40)}…` : edit.before;
         const { msg, loc, named } = this.resolve(edit);
+        // The text the AI wrote goes through the chat's output regex, as a normal reply would
+        // (edits carried over from a saved version already have).
+        if (msg && this.outputRegex && !edit.carried && (loc === 'overlap' || (loc && typeof loc !== 'string'))) {
+            const after = this.outputRegex(msg.id, edit.after);
+            if (after !== edit.after) {
+                const index = this.scene.messages.indexOf(msg) + 1;
+                const regexed = { ...edit, after, regexed: true };
+                const at = after === edit.before ? null : this.locate(this.sentTexts[msg.id] ?? '', regexed, this.spans.get(msg.id) ?? [], this.lastStart.get(msg.id) ?? 0, false, this.ranges[msg.id] ?? null);
+                if (at === 'duplicate') return { ok: false, messageId: msg.id, repeated: true };
+                received();
+                edit.num = index;
+                // Nothing left to change once the regex has run.
+                if (after === edit.before) return { ok: false, messageId: msg.id };
+                if (at === 'outside') return reject(`メッセージ #${index}: 修正箇所「${shown}」が今回推敲する範囲の外にあるため、この修正は反映していません。`, msg.id);
+                if (!at || typeof at === 'string') return reject(`メッセージ #${index}: 修正箇所「${shown}」が別の修正と重なっているため、この修正は反映していません。`, msg.id);
+                return this.accept(regexed, msg, at);
+            }
+        }
         // Already applied (a continuation repeating an edit it was sent): not received again.
         if (loc === 'duplicate') return { ok: false, messageId: msg.id, repeated: true };
         received();
@@ -341,9 +361,16 @@ export class EditApplier {
         }
         const index = this.scene.messages.indexOf(msg) + 1;
         edit.num = index;
-        const spans = this.spans.get(msg.id) ?? [];
         if (loc === 'outside') return reject(`メッセージ #${index}: 修正箇所「${shown}」が今回推敲する範囲の外にあるため、この修正は反映していません。`, msg.id);
         if (loc === 'overlap') return reject(`メッセージ #${index}: 修正箇所「${shown}」が別の修正と重なっているため、この修正は反映していません。`, msg.id);
+        return this.accept(edit, msg, loc);
+    }
+
+    /** Records an edit placed at `loc`. */
+    accept(edit, msg, loc) {
+        const index = this.scene.messages.indexOf(msg) + 1;
+        edit.num = index;
+        const spans = this.spans.get(msg.id) ?? [];
         spans.push({ ...loc.span, seq: this.seq++ });
         spans.sort((a, b) => a.start - b.start || a.seq - b.seq);
         this.spans.set(msg.id, spans);

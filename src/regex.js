@@ -2,9 +2,10 @@
  * SceneVault — SillyTavern Regex extension support.
  *
  * In a normal chat, every message goes through the Regex extension before it
- * is put into the prompt ("Alter Outgoing Prompt" scripts and scripts without
- * an "only" flag, for user input / AI output, with depth limits). SceneVault
- * sends the scene the same way.
+ * is put into the prompt ("Alter Outgoing Prompt" scripts, with depth limits).
+ * SceneVault sends the scene the same way. Scripts without an "only" flag
+ * change what the user sends (user input) and what the AI replies (AI
+ * output); SceneVault runs them on the text the AI writes for each edit.
  *
  * The scene itself keeps the raw text. When the AI returns a refined message,
  * the parts the regex removed or replaced (status blocks, hidden tags…) are put
@@ -58,6 +59,31 @@ export async function promptTexts(scene, texts) {
         }
     });
     return { texts: out, changedIds, available: true };
+}
+
+/**
+ * The "input / output" regex of a normal chat (scripts without an "only"
+ * flag): user input for user messages, AI output for the others. Null when
+ * the Regex extension is not available.
+ * @param {{messages: Array<{id:string, role:string}>}} scene
+ * @returns {Promise<((messageId: string, text: string) => string)|null>}
+ */
+export async function outputRegexer(scene) {
+    const engine = await loadEngine();
+    if (typeof engine?.getRegexedString !== 'function') return null;
+    const user = engine.regex_placement?.USER_INPUT ?? PLACEMENT_USER_INPUT;
+    const ai = engine.regex_placement?.AI_OUTPUT ?? PLACEMENT_AI_OUTPUT;
+    const roles = new Map(scene.messages.map((m) => [m.id, m.role]));
+    return (messageId, text) => {
+        if (!text) return text;
+        try {
+            const r = engine.getRegexedString(text, roles.get(messageId) === 'user' ? user : ai);
+            return typeof r === 'string' ? r : text;
+        } catch (e) {
+            console.warn('[SceneVault] output regex failed', e);
+            return text;
+        }
+    };
 }
 
 /** Diff operations annotated with positions on both sides. */

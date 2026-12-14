@@ -168,6 +168,25 @@ test('after a stop, what is left is split again for a new size, keeping the edit
     assert.equal(left.parts[1], null);
 });
 
+test('sizes are those of the text as sent: what the regex removes does not count', async () => {
+    const { planBatches, replanRemaining } = await import('../src/ai.js');
+    const status = `<status>${'x'.repeat(3000)}</status>\n`;
+    const body = Array.from({ length: 30 }, (_, i) => `${i}行目の本文です。\n`).join('');
+    const raw = { a: status + body, b: 'b'.repeat(100) };
+    const sent = { a: body, b: raw.b };
+    // Without regex the status block alone is over the size; as sent, a and b fit in one request.
+    assert.equal(planBatches(['a', 'b'], raw, 1000).batches.length > 1, true);
+    assert.deepEqual(planBatches(['a', 'b'], raw, 1000, sent), { batches: [['a', 'b']], parts: [null] });
+    // Pieces are cut by the text as sent and kept as ranges of the raw text.
+    const { parts } = planBatches(['a'], raw, 200, sent);
+    assert.ok(parts.length > 1);
+    assert.equal(parts.at(-1).end, raw.a.length);
+    for (let i = 1; i < parts.length; i++) assert.equal(parts[i].start, parts[i - 1].end);
+    for (const p of parts.slice(1)) assert.ok(raw.a.slice(p.start, p.end).replace(/<status>[\s\S]*?<\/status>\n/, '').length <= 200);
+    const left = replanRemaining({ batches: [['a', 'b']], parts: [null], batchIndex: 0, hasEdits: false, head: raw, draft: raw, budget: 0, sent });
+    assert.equal(left.chars, body.length + 100);
+});
+
 test('the prompt for a piece names the piece and quotes it', async () => {
     const { buildPrompt } = await import('../src/ai.js');
     const scene = { title: 'T', messages: [{ id: 'a', name: 'A', role: 'user' }, { id: 'b', name: 'B', role: 'assistant' }] };
