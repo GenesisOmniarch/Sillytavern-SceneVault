@@ -170,3 +170,25 @@ test('resume through Tool Delivery: earlier edits go into the user turn, not a p
     const td2 = withContinuation([{ role: 'system', content: 'sys' }], done, { toolDelivery: true });
     assert.deepEqual(td2.map((m) => m.role), ['system', 'user']);
 });
+
+test('an empty stream says what is known, and Tool Delivery\'s reason when it sent no write_reply', async () => {
+    const emptyStream = () => async function* () { yield { text: '', state: { reasoning: 'thinking' } }; };
+    fakeSillyTavern({ reply: emptyStream });
+    withTd(true);
+    globalThis.ToolDelivery.lastRequest = () => ({ id: 3, writeReply: false, reason: 'Prompt Post-Processing "strict" removes tool calls' });
+    await assert.rejects(
+        callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, stream: true }),
+        (err) => {
+            assert.match(err.message, /データ受信 1回、推論 8文字、本文 0文字/);
+            assert.match(err.message, /write_reply を付けずに送りました（Prompt Post-Processing "strict"/);
+            assert.doesNotMatch(err.message, /可能性/);
+            return true;
+        },
+    );
+    globalThis.ToolDelivery.lastRequest = () => ({ id: 4, writeReply: true, reason: null });
+    await assert.rejects(
+        callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, stream: true }),
+        (err) => /終了理由（finish reason）が渡されない/.test(err.message) && !/可能性/.test(err.message),
+    );
+    delete globalThis.ToolDelivery;
+});

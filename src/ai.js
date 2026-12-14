@@ -263,7 +263,7 @@ export async function reasoningPayload(effort, { source, includeBody = '' }) {
 /** The stream stopped delivering data (the connection hangs). */
 export class StreamStalledError extends Error {
     constructor(seconds) {
-        super(`ストリーミングが途中で止まりました（${seconds}秒間データが届きませんでした）。接続が切れた可能性があります。`);
+        super(`ストリーミングが途中で止まりました（${seconds}秒間データが届きませんでした）。`);
         this.name = 'StreamStalledError';
     }
 }
@@ -279,10 +279,10 @@ const STALLED = Symbol('stalled');
 export function toolDeliveryEmptyReason(status) {
     if (!status || typeof status !== 'object' || status.delivered) return null;
     if (status.seen) {
-        return 'AIの応答（Tool Delivery 拡張の write_reply）が途中で途切れたため、本文を取り出せませんでした。応答トークン数の上限に達したか、接続が切れた可能性があります。Tool Delivery 拡張の「途中で切れた返答を救済する」をオンにすると、途切れる前までの部分を受け取れます。';
+        return 'AIの応答（Tool Delivery 拡張の write_reply）が途中で途切れたため、本文を取り出せませんでした。Tool Delivery 拡張の「途中で切れた返答を救済する」をオンにすると、途切れる前までの部分を受け取れます。';
     }
     if (status.forced) {
-        return 'AIが write_reply（Tool Delivery 拡張）を呼ばずに、空の応答を返しました。安全フィルター等でブロックされたか、接続先が関数呼び出しの強制に対応していない可能性があります。再実行するか、Tool Delivery 拡張（0.5.0 以降）の「呼び出しが返らなければ送り直す」をオンにして「送り直す上限回数」を増やしてください。';
+        return 'AIが write_reply（Tool Delivery 拡張）を呼ばずに、空の応答を返しました。送り直しの経過は Tool Delivery のデバッグログ（request from SceneVault の行）に記録されています。送り直しの回数は Tool Delivery の「送り直す上限回数」で増やせます。';
     }
     return null;
 }
@@ -294,9 +294,10 @@ export function toolDeliveryEmptyReason(status) {
  * Not used for a stream read by tool-delivery: write_reply's text can come
  * in one piece at the end (Gemini), after a long silence.
  */
-async function readStream(result, signal, onProgress, stallMs = 0) {
-    if (typeof result !== 'function') return readJson(result);
+async function readStream(result, signal, onProgress, stallMs = 0, marked = false) {
+    if (typeof result !== 'function') return readJson(result, marked);
     let text = '';
+    let chunks = 0;
     let reasoning = '';
     let started = false;
     let delivery = null;
@@ -316,6 +317,7 @@ async function readStream(result, signal, onProgress, stallMs = 0) {
         if (r.done) break;
         if (signal?.aborted) throw new GenerationCancelled();
         started = true;
+        chunks++;
         const chunk = r.value;
         if (chunk?.toolDelivery && typeof chunk.toolDelivery === 'object') delivery = chunk.toolDelivery;
         text = typeof chunk === 'string' ? chunk : chunk?.text ?? text;
@@ -327,7 +329,9 @@ async function readStream(result, signal, onProgress, stallMs = 0) {
     if (!text.trim()) {
         const why = toolDeliveryEmptyReason(delivery);
         if (why) throw new EmptyResponseError(why, '');
-        throw new EmptyResponseError('AIの応答が空でした（ストリーミング）。安全フィルター等でブロックされた可能性があります。SceneVault の設定でストリーミングを「オフ」にして再実行すると、ブロックの理由が表示されます。', '');
+        const facts = `データ受信 ${chunks}回、推論 ${reasoning.length.toLocaleString()}文字、本文 0文字`;
+        const skipped = marked ? toolDeliverySkipNote() : '';
+        throw new EmptyResponseError(`AIの応答が空でした（ストリーミング：${facts}）。${skipped || 'ストリーミングでは SillyTavern から終了理由（finish reason）が渡されないため、理由は表示できません。ストリーミングをオフにすると、接続先が終了理由を返していればそれを表示します。'}`, '');
     }
     return text;
 }
@@ -352,7 +356,7 @@ export class EmptyResponseError extends Error {
  * explains empty replies (finish reason, block reason) instead of failing
  * silently.
  */
-function readJson(data) {
+function readJson(data, marked = false) {
     if (typeof data === 'string') return data;
     if (data && typeof data === 'object' && !('choices' in data) && typeof data.content === 'string' && !data.candidates) return data.content; // already extracted
     const ctx = globalThis.SillyTavern?.getContext?.();
@@ -391,6 +395,8 @@ function readJson(data) {
     if (hint) parts.push(hint);
     if (reasoning.trim()) parts.push('（推論だけが返され、本文がありませんでした）');
     if (used != null) parts.push(`出力トークン: ${used}。`);
+    if (!why) parts.push('接続先は終了理由もエラーも返していません。');
+    if (marked) parts.push(toolDeliverySkipNote());
     let raw = '';
     try {
         raw = JSON.stringify(data, null, 2).slice(0, 20000);
@@ -407,11 +413,11 @@ const HTTP_HINTS = {
     413: 'リクエストが大きすぎます（部分修正で対象を絞ってください）',
     429: '利用制限に達しました（しばらく待ってから再実行してください）',
     500: '接続先でエラーが発生しました',
-    502: 'SillyTavern のサーバーから接続先に接続できませんでした（インターネット接続の瞬断、DNS で接続先の名前を引けない〔ENOTFOUND〕、接続先の停止など）。通常のチャットも同じ時点では失敗します',
+    502: 'SillyTavern のサーバーが接続先から正常な応答を得られませんでした',
     503: '接続先が利用できません（混雑・メンテナンス中）',
     504: '接続先がタイムアウトしました',
     522: '接続先に接続できませんでした（Cloudflare 522）',
-    524: '接続先が約100秒以内に応答を始めずタイムアウトしました（Cloudflare 524）。AIが書き始める前の推論（思考）に時間がかかっている可能性が高いです。プリセットの「推論の強さ」を下げるか、部分修正で対象を減らしてください',
+    524: '接続先が約100秒以内に応答を始めなかったため、中継サーバー（Cloudflare）が接続を打ち切りました（524）',
 };
 const STATUS_TEXT = { 'Bad Request': 400, Unauthorized: 401, Forbidden: 403, 'Not Found': 404, 'Request Timeout': 408, 'Payload Too Large': 413, 'Too Many Requests': 429, 'Internal Server Error': 500, 'Bad Gateway': 502, 'Service Unavailable': 503, 'Gateway Timeout': 504 };
 
@@ -424,7 +430,7 @@ export function describeError(err) {
     let text = parts.join(': ') || 'AIへのリクエストに失敗しました';
     if (/^(<none>|unknown|Unknown error occurred|Response not OK)$/i.test(text.trim()) || /A timeout occurred|Error code 524/i.test(text)) {
         return /524|timeout/i.test(text)
-            ? `接続先がタイムアウトしました（Cloudflare 524 など）。（${text.slice(0, 60)}）`
+            ? `接続先がタイムアウトしました（${text.slice(0, 60)}）。`
             : `接続先がエラーを返しましたが、内容がありませんでした（${text}）。接続先からの詳しいエラー内容は SillyTavern のサーバー画面（ターミナル）に表示されています。`;
     }
     const status = Number((text.match(/status (\d{3})/) || [])[1]) || STATUS_TEXT[text.trim()];
@@ -486,6 +492,18 @@ export function toolDeliveryMark() {
     return null;
 }
 
+/**
+ * What Tool Delivery did with SceneVault's last request, when it did not add
+ * write_reply (its own record, Tool Delivery 0.5.4+); '' otherwise.
+ */
+export function toolDeliverySkipNote() {
+    try {
+        const last = globalThis.ToolDelivery?.lastRequest?.('SceneVault');
+        if (last && last.writeReply === false) return `Tool Delivery はこのリクエストに write_reply を付けずに送りました（${last.reason ?? '理由の記録なし'}）。`;
+    } catch { /* ignore */ }
+    return '';
+}
+
 /** Whether a Connection Manager profile uses Chat Completion. */
 export function profileUsesChatCompletion(profileId) {
     try {
@@ -544,7 +562,7 @@ export async function callModel({ messages, responseLength, signal, profileId = 
             const live = livePreset ? await livePresetPayload(ctx) : {};
             const delivery = profileUsesChatCompletion(profileId) ? toolDeliveryMark() : null;
             const result = await svc.sendRequest(profileId, messages, length ?? undefined, { stream, signal, extractData: stream, includePreset: true }, { ...live, ...extraPayload, ...delivery });
-            return await readStream(result, signal, onProgress, stallMs);
+            return await readStream(result, signal, onProgress, stallMs, Boolean(delivery));
         } catch (err) {
             throw wrap(err);
         }
@@ -558,7 +576,8 @@ export async function callModel({ messages, responseLength, signal, profileId = 
     const ccs = ctx.ChatCompletionService;
     if (ctx.mainApi === 'openai' && typeof ccs?.presetToGeneratePayload === 'function' && typeof ccs?.sendRequest === 'function' && typeof ctx.getChatCompletionModel === 'function') {
         try {
-            const override = { ...extraPayload, ...toolDeliveryMark(), messages, model: ctx.getChatCompletionModel(ctx.chatCompletionSettings), stream };
+            const delivery = toolDeliveryMark();
+            const override = { ...extraPayload, ...delivery, messages, model: ctx.getChatCompletionModel(ctx.chatCompletionSettings), stream };
             if (length) override.max_tokens = length;
             const payload = await ccs.presetToGeneratePayload(samplingOnly(presetData), {}, override);
             const types = ctx.eventTypes ?? ctx.event_types;
@@ -567,7 +586,7 @@ export async function callModel({ messages, responseLength, signal, profileId = 
             if (notifyExtensions && types?.CHAT_COMPLETION_SETTINGS_READY) await ctx.eventSource?.emit?.(types.CHAT_COMPLETION_SETTINGS_READY, payload);
             if (signal?.aborted) throw new GenerationCancelled();
             const result = await ccs.sendRequest(payload, false, signal);
-            return await readStream(result, signal, onProgress, stallMs);
+            return await readStream(result, signal, onProgress, stallMs, Boolean(delivery));
         } catch (err) {
             throw wrap(err);
         }
@@ -590,7 +609,7 @@ export async function callModel({ messages, responseLength, signal, profileId = 
         const result = await Promise.race([request, aborted]);
         if (signal?.aborted) throw new GenerationCancelled();
         const text = typeof result === 'string' ? result : String(result ?? '');
-        if (!text.trim()) throw new EmptyResponseError('AIの応答が空でした。安全フィルター等でブロックされた可能性があります。', '');
+        if (!text.trim()) throw new EmptyResponseError('AIの応答が空でした（この接続方法では、接続先の終了理由は受け取れません）。', '');
         return text;
     } catch (err) {
         throw wrap(err);

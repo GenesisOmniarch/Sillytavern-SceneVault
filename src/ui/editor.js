@@ -1748,8 +1748,8 @@ export class EditorView {
                     }
                     if (!legacy && !es.done) {
                         throw Object.assign(new Error(es.partial
-                            ? '応答が修正の途中で途切れました。応答トークン数の上限に達したか、接続が切れた可能性があります。'
-                            : '応答が終了の合図（<done/>）なしで終わりました。応答トークン数の上限に達した可能性があります。'), { raw, incomplete: true });
+                            ? '応答が修正の途中で途切れました。'
+                            : '応答が終了の合図（<done/>）なしで終わりました。'), { raw, incomplete: true });
                     }
                     return legacy;
                 };
@@ -1842,11 +1842,7 @@ export class EditorView {
     async onRunFailed(run, err, raw, seconds, stream) {
         const cancelled = err instanceof GenerationCancelled;
         let message = cancelled ? '推敲を中断しました。' : err.message;
-        if (!cancelled && !err.incomplete && err.name !== 'StreamStalledError' && !/一度に推敲する量|推論の強さ/.test(message) && (/\b524\b|timed? ?out|タイムアウト/i.test(message) || seconds >= 90)) {
-            message += stream
-                ? `\n\n約${Math.round(seconds)}秒後に失敗しています。AIが書き始めるまでに時間がかかりすぎ、途中の中継サーバー（Cloudflare など）の約100秒の制限に掛かった可能性があります。部分修正で対象を減らすか、SceneVault の設定「一度に推敲する量」で分割してください。`
-                : `\n\n約${Math.round(seconds)}秒後に失敗しています。ストリーミングなしの長い応答が、途中の中継サーバー（Cloudflare など）の約100秒の制限でタイムアウトした可能性があります。SceneVault の設定で「ストリーミング」をオンにしてください。`;
-        }
+        if (!cancelled && seconds >= 1) message += `\n\n（送信から約${Math.round(seconds)}秒後）`;
         const progress = run.received.length > 0 || run.batchIndex > 0;
         const fatal = /検証エラー|履歴が変更/.test(err.message);
         // A reply was paid for even when no edit could be read: it is kept, never thrown away.
@@ -1902,7 +1898,7 @@ export class EditorView {
         if (!complete) {
             const done = run.batches.slice(0, run.batchIndex).flat();
             const left = run.targetIds.filter((id) => !done.includes(id) && !all.some((c) => c.messageId === id));
-            warnings.unshift(`推敲が途中で止まった時点（${changes.length}件の修正）までを確定しました。${left.length ? `メッセージ ${left.map((id) => `#${this.session.ids.indexOf(id) + 1}`).join(', ')} などは推敲されていない可能性があります。` : ''}「続きから推敲」で残りを推敲できます。`);
+            warnings.unshift(`推敲が途中で止まった時点（${changes.length}件の修正）までを確定しました。${left.length ? `メッセージ ${left.map((id) => `#${this.session.ids.indexOf(id) + 1}`).join(', ')} には修正が届いていません。` : ''}「続きから推敲」で残りを推敲できます。`);
             // What "continue" needs: the text before the run and every edit so far.
             resume = {
                 sourceVersionId: run.sourceVersionId ?? run.baseVersionId,
@@ -2123,7 +2119,7 @@ export class EditorView {
         if (!st.stream) {
             toast('info', 'ストリーミングがオフのため、応答全体を受け取ってからまとめて反映しました。SceneVault の設定「ストリーミング」をオンにすると、届いた修正から順に反映されます。');
         } else if (st.chars > 400 && st.chunks <= 3) {
-            toast('warning', `応答が${st.chunks}回でまとめて届いたため、修正を1件ずつ反映できませんでした。接続先（またはプロキシ）がストリーミングを中継せず、生成が終わってから一括で返している可能性があります。`, { title: 'ストリーミングされませんでした' });
+            toast('warning', `応答が${st.chunks}回でまとめて届いたため、修正を1件ずつ反映できませんでした。`, { title: 'ストリーミングされませんでした' });
         }
     }
 
