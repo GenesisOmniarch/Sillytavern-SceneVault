@@ -2273,9 +2273,7 @@ export class EditorView {
     explainStreaming() {
         const st = this.streamStats;
         if (!st) return;
-        if (!st.stream) {
-            toast('info', 'ストリーミングがオフのため、応答全体を受け取ってからまとめて反映しました。SceneVault の設定「ストリーミング」をオンにすると、届いた修正から順に反映されます。');
-        } else if (st.chars > 400 && st.chunks <= 3) {
+        if (st.stream && st.chars > 400 && st.chunks <= 3) {
             toast('warning', `応答が${st.chunks}回でまとめて届いたため、修正を1件ずつ反映できませんでした。`, { title: 'ストリーミングされませんでした' });
         }
     }

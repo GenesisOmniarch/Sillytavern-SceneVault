@@ -15,7 +15,7 @@ import { h, icon, toast, openDialog, tagInput, applyThemeClass } from './src/ui/
 import { formatDate, parseTags, truncate } from './src/util.js';
 import { listProfiles, listPresetNames, PRESET_CURRENT, PRESET_NONE, CONNECTION_CURRENT } from './src/connection.js';
 
-const VERSION = '1.9.13';
+const VERSION = '1.9.14';
 
 const DEFAULT_SETTINGS = Object.freeze({
     storage: 'server',
@@ -301,7 +301,7 @@ function addSettingsPanel() {
         h('label', null, label), control, hint ? h('small.sv-st-hint', null, hint) : null);
 
     const storageSel = h('select.text_pole', null,
-        h('option', { value: 'server' }, 'SillyTavern サーバー（推奨）'),
+        h('option', { value: 'server' }, 'SillyTavern サーバー'),
         h('option', { value: 'browser' }, 'このブラウザ（IndexedDB）'));
     storageSel.value = s.storage;
     storageSel.addEventListener('change', () => {
@@ -379,7 +379,7 @@ function addSettingsPanel() {
     });
     const streamSel = h('select.text_pole',
         null,
-        h('option', { value: 'on' }, 'オン（推奨）'),
+        h('option', { value: 'on' }, 'オン'),
         h('option', { value: 'auto' }, 'SillyTavern の設定に従う'),
         h('option', { value: 'off' }, 'オフ'));
     streamSel.value = s.stream;
@@ -451,14 +451,14 @@ function addSettingsPanel() {
                 field('推敲に使うプリセット', presetSel, '通常のチャットと同じく、プリセットの有効なプロンプトを順番どおりに送ります。キャラクター説明・性格・シナリオ・ペルソナの欄はシーンのキャラクターの内容で埋まります。「現在のプリセット」はプロファイル選択時、そのプロファイルのプリセットになります。'),
                 field('シーンの送り方', formatSel, '「チャット履歴として送る」: シーンのユーザー発言をユーザー、キャラクターの発言をアシスタントのメッセージとして、通常のチャット履歴と同じ形で送り、その後に推敲の依頼を送ります。各メッセージの先頭には番号の見出し（[#1 名前] など）が付きます。'),
                 field('プロンプトの並び', layoutSel, '「通常チャットと同じ」: シーンの後に推敲依頼（ユーザーメッセージ）を入れ、その後ろに履歴後のプロンプトが続きます。「必ず最後」: 推敲依頼を最後のユーザーメッセージにします。編集画面の「送信内容を確認」で実際の内容を確認できます。'),
-                field('ストリーミング', streamSel, '推敲ではシーン全体を書き直すため応答が長く、ストリーミングなしでは途中の中継サーバー（Cloudflare など）が約100秒でタイムアウトすることがあります（エラー 524）。接続先がストリーミングに対応していない場合だけオフにしてください。'),
+                field('ストリーミング', streamSel, 'オンにすると、受け取った修正から順に本文へ反映します。オフにすると、応答全体を受け取ってからまとめて反映します。'),
                 h('label.checkbox_label', null, contBox, h('span', null, '応答が途切れたら自動で続きを要求する')),
                 h('small.sv-st-hint', null, '応答が長く、応答トークン数の上限や接続切れで途中で終わった場合に、受信済みの修正を保存したうえで、その続きだけを自動で出力させます（新しい修正が届かなくなったら止まります）。「中断」ボタンで止めた場合は自動では再開しません。'),
                 h('label.checkbox_label', null, regexBox, h('span', null, '正規表現（Regex 拡張機能）を適用する')),
                 h('small.sv-st-hint', null, '通常のチャットと同じく、「送信プロンプトを変更」などの正規表現を各メッセージに適用してから送ります。正規表現で取り除いた部分（ステータス欄など）は、推敲後の本文に自動で戻されます。'),
                 h('label.checkbox_label', null, notifyBox, h('span', null, '他の拡張機能にリクエストを渡す（上級者向け）')),
-                h('small.sv-st-hint', null, '送信内容を書き換える拡張機能を通常チャットで使っている場合だけオンにしてください。オフの方が SillyTavern や他の拡張機能への影響がありません。'),
-                field('一度に推敲する量（文字数の目安、0 = 分割しない）', batchInput, '通常は 0（分割しない）のままで構いません。推敲対象がこれより長いときは、メッセージ単位で何回かに分けて送り、結果を1つのバージョンにまとめます。シーン全体を毎回文脈として送るため、分けるほど入力トークン（料金）が増えます。AIが書き始めるまでに時間がかかりすぎて「524」になる場合だけ使ってください。'),
+                h('small.sv-st-hint', null, 'オンにすると、通常のチャットと同じく、送信前のリクエストを他の拡張機能にも渡します（送信内容を書き換える拡張機能が推敲のリクエストにも働きます）。'),
+                field('一度に推敲する量（文字数、0 = 分割しない）', batchInput, '推敲対象がこれより長いときは、メッセージ単位で何回かに分けて送り、結果を1つのバージョンにまとめます。分けた回ごとにシーン全体を文脈として送ります。'),
                 field('応答トークン数（0 = プリセット／SillyTavern の設定に従う）', lenInput, 'SceneVault 側では上限を設けません。0 以外を入れたときだけその値を使います。'),
                 field('推敲の方針（空欄 = 既定）', promptArea, '最後のユーザーメッセージ内に含めて送ります。出力形式の指定は自動で付加されます。'),
                 field('「自動改善」の方針（空欄 = 既定）', guideArea),
