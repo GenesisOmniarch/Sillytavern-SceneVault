@@ -256,6 +256,104 @@ export function planBatches(targetIds, texts, budget) {
     return { batches, parts };
 }
 
+function commonSuffixLength(a, b) {
+    let n = 0;
+    while (n < a.length && n < b.length && a[a.length - 1 - n] === b[b.length - 1 - n]) n++;
+    return n;
+}
+
+/**
+ * Splits what is left of an interrupted refinement again, for a new batch size.
+ * The batches already done stay as they are. In the batch that was running,
+ * the edits received are kept; the text after the last of them (and the
+ * messages after it) is what remains. A message refined only in part goes on
+ * as pieces, so its earlier edits are not refined again.
+ * @param {object} p
+ * @param {string[][]} p.batches
+ * @param {Array<object|null>|null} p.parts
+ * @param {number} p.batchIndex  the batch that was running
+ * @param {boolean} p.hasEdits   whether that batch has received edits
+ * @param {Record<string,string>} p.head   texts before the run
+ * @param {Record<string,string>} p.draft  texts now (with the edits received)
+ * @param {number} p.budget
+ * @returns {{batches: string[][], parts: Array<object|null>, chars: number}} the batches from batchIndex on
+ */
+export function replanRemaining({ batches, parts, batchIndex, hasEdits, head, draft, budget }) {
+    const segs = [];
+    const len = (id) => (head[id] ?? '').length;
+    const done = (id, start, end) => {
+        // Where the text left to refine starts: after the last change, at the next line or sentence start.
+        const text = head[id] ?? '';
+        const tail = commonSuffixLength(draft[id] ?? '', text);
+        let p = Math.min(end, Math.max(start, len(id) - tail));
+        const closer = /[。！？!?…」』）)】"'”’]/;
+        while (p < end && !(p === 0 || text[p - 1] === '\n' || (closer.test(text[p - 1]) && !closer.test(text[p])))) p++;
+        return p;
+    };
+    const cur = batches[batchIndex] ?? [];
+    const piece = parts?.[batchIndex] ?? null;
+    if (piece) {
+        const start = hasEdits ? done(piece.id, piece.start, piece.end) : piece.start;
+        if (start < piece.end) segs.push({ id: piece.id, start, end: piece.end });
+    } else {
+        let last = -1;
+        if (hasEdits) cur.forEach((id, i) => { if ((draft[id] ?? '') !== (head[id] ?? '')) last = i; });
+        cur.forEach((id, i) => {
+            if (i < last) return;
+            if (i === last) {
+                const start = done(id, 0, len(id));
+                if (start < len(id)) segs.push({ id, start, end: len(id) });
+                return;
+            }
+            segs.push({ id, start: 0, end: len(id) });
+        });
+    }
+    for (let b = batchIndex + 1; b < batches.length; b++) {
+        const p = parts?.[b] ?? null;
+        if (p) segs.push({ id: p.id, start: p.start, end: p.end });
+        else for (const id of batches[b]) segs.push({ id, start: 0, end: len(id) });
+    }
+    // Pieces of one message that follow each other become one stretch again.
+    const merged = [];
+    for (const s of segs) {
+        const prev = merged.at(-1);
+        if (prev && prev.id === s.id && prev.end === s.start) prev.end = s.end;
+        else merged.push({ ...s });
+    }
+
+    const out = { batches: [], parts: [], chars: 0 };
+    let group = [];
+    let size = 0;
+    const flush = () => {
+        if (!group.length) return;
+        out.batches.push(group);
+        out.parts.push(null);
+        group = [];
+        size = 0;
+    };
+    for (const s of merged) {
+        out.chars += s.end - s.start;
+        const whole = s.start === 0 && s.end === len(s.id);
+        if (whole && !(budget > 0 && s.end > budget)) {
+            if (budget > 0 && group.length && size + s.end > budget) flush();
+            group.push(s.id);
+            size += s.end;
+            continue;
+        }
+        flush();
+        const text = (head[s.id] ?? '').slice(s.start, s.end);
+        const cuts = budget > 0 ? cutPoints(text, budget) : [text.length];
+        let from = s.start;
+        cuts.forEach((c, index) => {
+            out.batches.push([s.id]);
+            out.parts.push({ id: s.id, start: from, end: s.start + c, index, count: cuts.length });
+            from = s.start + c;
+        });
+    }
+    flush();
+    return out;
+}
+
 /**
  * Messages appended to a request to resume an interrupted reply: the edits
  * already received (as the AI's own turn) and a short request to go on. The

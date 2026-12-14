@@ -5,7 +5,7 @@
 
 import { h, icon, button, iconButton, toggleSwitch, segmented, toast, confirmDialog, openDialog, openPopover, closePopover, openMenu, checkControl } from './dom.js';
 import { computeHunks, revertHunk } from '../diff.js';
-import { buildPrompt, planBatches, callModel, reasoningPayload, presetReasoningEffort, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, continuationMessages, toolDeliveryMark, profileUsesChatCompletion, GenerationCancelled } from '../ai.js';
+import { buildPrompt, planBatches, replanRemaining, callModel, reasoningPayload, presetReasoningEffort, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, continuationMessages, toolDeliveryMark, profileUsesChatCompletion, GenerationCancelled } from '../ai.js';
 import { EditApplier, EditStream, explainNoEdits, parseEdits, serializeEdits } from '../edits.js';
 import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
 import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData, describeRoute, listProfiles, CONNECTION_CURRENT, PRESET_CURRENT } from '../connection.js';
@@ -841,7 +841,18 @@ export class EditorView {
         const chars = ids.reduce((n, id) => n + String(texts[id] ?? '').length, 0);
         const budget = this.batchBudget();
         const parts = budget > 0 ? planBatches(ids, texts, budget).batches.length : 1;
-        const line = h('p.sv-muted.sv-small', null, `推敲範囲: ${chars.toLocaleString()}文字 · ${budget > 0 ? `「一度に推敲する量」${budget.toLocaleString()}文字 → ${parts}回に分けて送ります` : '分割なし（「一度に推敲する量」0）'}`);
+        const sizeText = budget > 0 ? `「一度に推敲する量」${budget.toLocaleString()}文字` : '「一度に推敲する量」0（分割なし）';
+        let line = h('p.sv-muted.sv-small', null, `推敲範囲: ${chars.toLocaleString()}文字 · ${budget > 0 ? `${sizeText} → ${parts}回に分けて送ります` : '分割なし（「一度に推敲する量」0）'}`);
+        // A stopped run goes on with what is left, split for the current size.
+        const run = this.session.pendingRun;
+        if (run && !this.state.running && !run.sourceVersionId && run.batches?.length) {
+            const same = this.plannedBudget(run) === budget;
+            const left = same ? null : replanRemaining({ batches: run.batches, parts: run.parts ?? null, batchIndex: run.batchIndex, hasEdits: (run.received?.length ?? 0) > 0, head: this.session.headTexts, draft: this.session.draft, budget });
+            const count = same ? run.batches.length - run.batchIndex : left.batches.length;
+            line = h('p.sv-muted.sv-small', null, same
+                ? `途中の推敲: 残り ${count}回（${sizeText}で分けたまま）`
+                : `途中の推敲: 残り ${left.chars.toLocaleString()}文字 · ${sizeText} → 続きを ${count}回に分けて送ります（受信済みの修正はそのまま）`);
+        }
         // Measured facts only: the last failed request of this scene.
         const m = (this.lastMeasure && !this.lastMeasure.ok ? this.lastMeasure : null) ?? this.scene.lastFailedRequest ?? null;
         if (!m) return line;
@@ -1194,6 +1205,8 @@ export class EditorView {
             parts: plan.parts,
             // Text of a cut message when its current piece started (after the earlier pieces).
             partBase: null,
+            // The batch size the batches were made for.
+            budget: batches ? null : this.batchBudget(),
             batchIndex: 0,
             received: [],
             batchChanges: [],
@@ -1377,6 +1390,7 @@ export class EditorView {
         const run = this.newRun({ targetIds, method: v.method ?? 'auto', instruction: v.instruction ?? '', batches: keep ? v.resume.batches : [targetIds], parts: keep ? v.resume.parts ?? null : null });
         if (keep) run.batchIndex = Math.min(v.resume.batchIndex ?? 0, run.batches.length - 1);
         if (keep) run.partBase = v.resume.partBase ?? null;
+        run.budget = keep ? v.resume.budget ?? null : 0;
         run.sourceVersionId = v.resume?.sourceVersionId ?? v.parentId;
         run.continuesVersionId = v.id;
         // Edits of earlier batches are already in the texts; only the current batch is replayed.
@@ -1450,7 +1464,7 @@ export class EditorView {
         const piece = run.parts?.[b] ?? null;
         let part = null;
         if (piece) {
-            if (piece.index > 0) base[piece.id] = run.partBase?.id === piece.id ? run.partBase.text : this.session.draft[piece.id];
+            if (piece.start > 0) base[piece.id] = run.partBase?.id === piece.id ? run.partBase.text : this.session.draft[piece.id];
             part = this.partRange(piece, head[piece.id] ?? '', base[piece.id] ?? '');
         }
         const req = await this.buildRequest({ targetIds: ids, instruction: run.instruction, baseTexts: base, method: run.method, part });
@@ -1598,6 +1612,12 @@ export class EditorView {
         const resuming = run.received.length > 0 || run.batchIndex > 0;
         let request;
         try {
+            await this.replanIfChanged(run);
+            if (run.batchIndex >= run.batches.length) {
+                // Nothing left to refine with the new split.
+                await this.finishRun(run, true, '');
+                return;
+            }
             request = await this.buildBatchRequest(run, run.batchIndex);
         } catch (err) {
             toast('error', err.message, { title: resuming ? '再開できません' : '推敲を開始できません' });
@@ -1991,6 +2011,7 @@ export class EditorView {
                 batches: run.batches,
                 parts: run.parts ?? null,
                 partBase: run.partBase ?? null,
+                budget: run.budget ?? null,
                 batchIndex: run.batchIndex,
                 // The edits of the batch that was running (replayed by "continue").
                 current: (run.batchChanges ?? []).map((c) => ({ num: this.session.ids.indexOf(c.messageId) + 1, before: c.before, after: c.after, reason: c.reason ?? '' })),
@@ -2194,7 +2215,46 @@ export class EditorView {
     /** Before a piece of a long message starts: keeps the message as the earlier pieces left it. */
     notePartBase(run) {
         const piece = run.parts?.[run.batchIndex] ?? null;
-        run.partBase = piece && piece.index > 0 ? { id: piece.id, text: this.session.draft[piece.id] ?? '' } : null;
+        run.partBase = piece && piece.start > 0 ? { id: piece.id, text: this.session.draft[piece.id] ?? '' } : null;
+    }
+
+    /** The batch size an interrupted run was split for (null: unknown). */
+    plannedBudget(run) {
+        if (run.budget != null) return run.budget;
+        return run.batches.length > 1 ? null : 0;
+    }
+
+    /**
+     * What is left of an interrupted run, split for the current batch size.
+     * @returns {Promise<{batches: string[][], parts: any[], chars: number}>}
+     */
+    async remainingPlan(run) {
+        const head = run.sourceVersionId ? await this.session.getTexts(run.sourceVersionId) : this.session.headTexts;
+        return replanRemaining({
+            batches: run.batches, parts: run.parts ?? null, batchIndex: run.batchIndex,
+            hasEdits: (run.received?.length ?? 0) > 0, head, draft: this.session.draft, budget: this.batchBudget(),
+        });
+    }
+
+    /**
+     * When the batch size was changed after a run stopped, what is left is
+     * split again. The edits received so far are kept as they are.
+     */
+    async replanIfChanged(run) {
+        const budget = this.batchBudget();
+        if (this.plannedBudget(run) === budget) return false;
+        const plan = await this.remainingPlan(run);
+        const b = run.batchIndex;
+        run.changes.push(...(run.batchChanges ?? []));
+        run.warnings.push(...(run.batchWarnings ?? []));
+        run.received = [];
+        run.batchChanges = [];
+        run.batchWarnings = [];
+        run.batches = [...run.batches.slice(0, b), ...plan.batches];
+        run.parts = [...(run.parts ?? run.batches.map(() => null)).slice(0, b), ...plan.parts];
+        run.budget = budget;
+        this.notePartBase(run);
+        return true;
     }
 
     /**

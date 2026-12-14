@@ -15,7 +15,7 @@ import { h, icon, toast, openDialog, tagInput, applyThemeClass } from './src/ui/
 import { formatDate, parseTags, truncate } from './src/util.js';
 import { listProfiles, listPresetNames, PRESET_CURRENT, PRESET_NONE, CONNECTION_CURRENT } from './src/connection.js';
 
-const VERSION = '1.9.17';
+const VERSION = '1.9.18';
 
 const DEFAULT_SETTINGS = Object.freeze({
     storage: 'server',
@@ -326,6 +326,8 @@ function addSettingsPanel() {
         s.batchChars = Math.max(0, parseInt(batchInput.value, 10) || 0);
         batchInput.value = s.batchChars;
         saveSettings();
+        // The open editor shows how the scene (or what is left of a stopped run) will be split.
+        state.app?.editor?.updateRefineControls?.();
     });
     const lenInput = h('input.text_pole', { type: 'number', min: 0, step: 256, value: s.responseLength });
     lenInput.addEventListener('change', () => {
@@ -458,7 +460,7 @@ function addSettingsPanel() {
                 h('small.sv-st-hint', null, '通常のチャットと同じく、「送信プロンプトを変更」などの正規表現を各メッセージに適用してから送ります。正規表現で取り除いた部分（ステータス欄など）は、推敲後の本文に自動で戻されます。'),
                 h('label.checkbox_label', null, notifyBox, h('span', null, '他の拡張機能にリクエストを渡す（上級者向け）')),
                 h('small.sv-st-hint', null, '送信内容を書き換える拡張機能を通常チャットで使っている場合だけオンにしてください。オフの方が SillyTavern や他の拡張機能への影響がありません。'),
-                field('一度に推敲する量（文字数の目安、0 = 分割しない）', batchInput, '通常は 0（分割しない）のままで構いません。推敲対象がこれより長いときは、メッセージ単位で何回かに分けて送ります。1件のメッセージがこれより長いときは、そのメッセージを改行（長い行は文末）の位置で分け、1回に1つの部分だけを推敲させます。結果は1つのバージョンにまとめます。シーン全体を毎回文脈として送るため、分けるほど入力トークン（料金）が増えます。AIが書き始めるまでに時間がかかりすぎて「524」になる場合だけ使ってください。'),
+                field('一度に推敲する量（文字数の目安、0 = 分割しない）', batchInput, '通常は 0（分割しない）のままで構いません。推敲対象がこれより長いときは、メッセージ単位で何回かに分けて送ります。1件のメッセージがこれより長いときは、そのメッセージを改行（長い行は文末）の位置で分け、1回に1つの部分だけを推敲させます。推敲が途中で止まったあとで変えた場合は、受信済みの修正を残し、残りの部分を新しい値で分け直して続きを送ります。結果は1つのバージョンにまとめます。シーン全体を毎回文脈として送るため、分けるほど入力トークン（料金）が増えます。AIが書き始めるまでに時間がかかりすぎて「524」になる場合だけ使ってください。'),
                 field('応答トークン数（0 = プリセット／SillyTavern の設定に従う）', lenInput, 'SceneVault 側では上限を設けません。0 以外を入れたときだけその値を使います。'),
                 field('推敲の方針（空欄 = 既定）', promptArea, '最後のユーザーメッセージ内に含めて送ります。出力形式の指定は自動で付加されます。'),
                 field('「自動改善」の方針（空欄 = 既定）', guideArea),

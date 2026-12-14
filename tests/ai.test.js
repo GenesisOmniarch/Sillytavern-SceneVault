@@ -136,6 +136,38 @@ test('a message longer than the budget is refined piece by piece, cut at line br
     assert.deepEqual(planBatches(['a', 'b'], texts, 0), { batches: [['a', 'b']], parts: [null] });
 });
 
+test('after a stop, what is left is split again for a new size, keeping the edits received', async () => {
+    const { planBatches, replanRemaining } = await import('../src/ai.js');
+    const line = (k, i) => `${k}${i}行目です。\n`;
+    const head = {
+        a: Array.from({ length: 40 }, (_, i) => line('a', i)).join(''),
+        b: 'b'.repeat(300),
+        c: Array.from({ length: 60 }, (_, i) => line('c', i)).join(''),
+    };
+    const plan = planBatches(['a', 'b', 'c'], head, 5000);
+    assert.deepEqual(plan.batches, [['a', 'b', 'c']]);
+    // Stopped in the only batch after an edit in the middle of a: the rest of a, then b and c.
+    const cut = head.a.indexOf('a20');
+    const draft = { ...head, a: `${head.a.slice(0, cut)}A20行目でした。\n${head.a.slice(cut + 'a20行目です。\n'.length)}` };
+    const r = replanRemaining({ ...plan, batchIndex: 0, hasEdits: true, head, draft, budget: 300 });
+    const pieces = r.parts.filter(Boolean);
+    const aPieces = pieces.filter((p) => p.id === 'a');
+    assert.ok(aPieces[0].start > cut && head.a.slice(aPieces[0].start).startsWith(draft.a.slice(draft.a.length - (head.a.length - aPieces[0].start))));
+    assert.equal(aPieces.at(-1).end, head.a.length);
+    assert.ok(r.batches.some((b, i) => !r.parts[i] && b.includes('b')));
+    assert.ok(pieces.filter((p) => p.id === 'c').length >= 2);
+    for (const p of pieces) assert.ok(p.end - p.start <= 300);
+    assert.equal(r.chars, head.a.length - aPieces[0].start + head.b.length + head.c.length);
+
+    // Stopped between batches (nothing received yet), size set to 0: the rest of a as one piece, then b and c whole.
+    const plan2 = planBatches(['a', 'b', 'c'], head, 250);
+    assert.equal(plan2.parts[1].id, 'a');
+    const left = replanRemaining({ ...plan2, batchIndex: 1, hasEdits: false, head, draft: head, budget: 0 });
+    assert.deepEqual(left.batches, [['a'], ['b', 'c']]);
+    assert.deepEqual([left.parts[0].start, left.parts[0].end], [plan2.parts[1].start, head.a.length]);
+    assert.equal(left.parts[1], null);
+});
+
 test('the prompt for a piece names the piece and quotes it', async () => {
     const { buildPrompt } = await import('../src/ai.js');
     const scene = { title: 'T', messages: [{ id: 'a', name: 'A', role: 'user' }, { id: 'b', name: 'B', role: 'assistant' }] };
