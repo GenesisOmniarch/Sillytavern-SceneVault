@@ -202,8 +202,10 @@ export class EditorView {
         const ref = this.state.baseRef;
         if (ref === 'original') return versions[0].id;
         if (ref === 'prev') {
-            // During (or after an interrupted) refinement: what it started from.
-            const run = this.activeRun ?? this.session.pendingRun;
+            // During a refinement, or after an interrupted one that already
+            // changed the text: what it started from. An interrupted run that
+            // changed nothing compares with the version before, as usual.
+            const run = this.activeRun ?? (this.session.isDirty() ? this.session.pendingRun : null);
             if (this.isViewingDraft && run && this.session.getVersion(run.baseVersionId)) return run.baseVersionId;
             if (this.isViewingDraft) return this.session.previousVersionId();
             const i = this.session.getVersionIndex(this.state.viewRef);
