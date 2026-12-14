@@ -122,3 +122,18 @@ test('preset reasoning effort: SillyTavern values → endpoint values; only Cust
     assert.deepEqual(await reasoningPayload('minimal', { source: 'openrouter' }), {});
     assert.deepEqual(await reasoningPayload('', { source: 'custom' }), {});
 });
+
+test('request timing: log and suggested amount per request', async () => {
+    const { addRequestLog, suggestBatchChars } = await import('../src/timing.js');
+    let log = [];
+    for (let i = 0; i < 35; i++) log = addRequestLog(log, { at: i, chars: 1, seconds: 1, ok: true });
+    assert.equal(log.length, 30);
+    assert.equal(log[0].at, 34);
+    // 20,000 characters failed after 600 s: about 200 s per request at 6,500.
+    assert.equal(suggestBatchChars({ chars: 20000, seconds: 600, ok: false }), 6500);
+    // Fast enough, too short to tell, or nothing to split: no suggestion.
+    assert.equal(suggestBatchChars({ chars: 20000, seconds: 150, ok: true }), null);
+    assert.equal(suggestBatchChars({ chars: 20000, seconds: 10, ok: false }), null);
+    assert.equal(suggestBatchChars({ chars: 400, seconds: 600, ok: false }), null);
+    assert.equal(suggestBatchChars({ chars: 3000, seconds: 3000, ok: false }), 500);
+});

@@ -11,6 +11,7 @@ import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.
 import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData, describeRoute, listProfiles, CONNECTION_CURRENT, PRESET_CURRENT } from '../connection.js';
 import { formatDate, formatRelative, truncate, debounce } from '../util.js';
 import { promptTexts as regexPromptTexts } from '../regex.js';
+import { suggestBatchChars, TARGET_SECONDS } from '../timing.js';
 
 /** Waits before retrying a failed connection (ms). */
 const RETRY_DELAYS = [3000, 10000];
@@ -819,6 +820,22 @@ export class EditorView {
         );
     }
 
+    /** Characters to refine, how they will be split, and the last failed request. */
+    renderSizeInfo() {
+        const ids = this.targetIds();
+        const texts = this.session.draft;
+        const chars = ids.reduce((n, id) => n + String(texts[id] ?? '').length, 0);
+        const budget = this.batchBudget();
+        const parts = budget > 0 ? splitBatches(ids, texts, budget).length : 1;
+        const line = h('p.sv-muted.sv-small', null, `推敲範囲: ${chars.toLocaleString()}文字 · ${budget > 0 ? `「一度に推敲する量」${budget.toLocaleString()}文字 → ${parts}回に分けて送ります` : '分割なし（「一度に推敲する量」0）'}`);
+        const m = this.lastMeasure ?? this.scene.lastFailedRequest ?? null;
+        const v = m && !m.ok ? suggestBatchChars(m) : null;
+        if (!v || v === budget) return line;
+        return h('div', null, line, h('p.sv-small', null,
+            `前回の依頼は ${m.chars.toLocaleString()}文字を送り、${m.seconds}秒後に失敗しました。1回を約${TARGET_SECONDS}秒に収める目安: ${v.toLocaleString()}文字 `,
+            button('この値を設定', { size: 'sm', onClick: () => this.applyBatchChars(v) })));
+    }
+
     updateRefineControls() {
         if (!this.runBtn) return;
         const st = this.state;
@@ -840,6 +857,7 @@ export class EditorView {
             this.partialInfo.hidden = false;
             this.partialInfo.replaceChildren(h('p.sv-muted.sv-small', null, `シーン全体（${total}件のメッセージ）を推敲します。`));
         }
+        this.partialInfo.append(this.renderSizeInfo());
         const isInstr = st.method === 'instruction';
         this.autoInfo.hidden = isInstr;
         this.instructionWrap.hidden = !isInstr;
@@ -898,6 +916,7 @@ export class EditorView {
                 h('div.sv-ver__main', null,
                     h('div.sv-ver__title', null, '推敲の途中結果', h('span.sv-badge.sv-badge--soft', null, '未確定')),
                     h('div.sv-ver__meta', null, `${(run.changes?.length ?? 0) + (run.batchChanges?.length ?? 0)}件の修正を反映済み。続きから再開するか、ここまでで確定してください。`),
+                    run.requestLog?.length ? this.renderRequestLog({ requestLog: run.requestLog, open: true }) : null,
                     h('div.sv-ver__actions', null,
                         button('続きから再開', { size: 'sm', icon: 'fa-play', variant: 'primary', onClick: () => this.resumeRun() }),
                         button('ここまでで確定', { size: 'sm', icon: 'fa-check', onClick: () => this.commitPending() })))));
@@ -939,6 +958,7 @@ export class EditorView {
         if (v.type !== 'original') meta.push(`対象: ${targetLabel(v.target, total)}`);
         if (v.type === 'ai') meta.push(METHOD_LABELS[v.method] ?? '');
         if (v.stats?.changedMessages !== undefined && v.type !== 'original') meta.push(`${v.stats.changedMessages}件のメッセージを変更`);
+        if (v.type === 'ai' && v.durationMs > 0) meta.push(`所要 ${Math.round(v.durationMs / 1000)}秒`);
 
         let reasonInfo = null;
         if (v.type === 'ai') {
@@ -983,6 +1003,7 @@ export class EditorView {
                 v.note && v.type !== 'ai' ? h('div.sv-ver__note', null, v.note) : null,
                 reasonInfo,
                 details,
+                v.type === 'ai' ? this.renderRequestLog(v) : null,
                 warnings,
                 this.canContinueVersion(v) ? h('div.sv-ver__continue', null,
                     button('続きから推敲', { size: 'sm', icon: 'fa-play', variant: 'primary', title: 'この推敲は途中で確定されています。受信済みの修正の続きから、残りを推敲します。', onClick: () => this.continueVersion(v) })) : null,
@@ -1162,6 +1183,8 @@ export class EditorView {
             warnings: [],
             requests: 0,
             resumes: 0,
+            // One entry per request: characters sent, seconds, result.
+            requestLog: [],
             startedAt: Date.now(),
             durationMs: 0,
             status: 'running',
@@ -1540,6 +1563,8 @@ export class EditorView {
 
     async executeRun(run) {
         const st = this.state;
+        this.lastMeasure = null;
+        run.requestLog ??= [];
         const resuming = run.received.length > 0 || run.batchIndex > 0;
         let request;
         try {
@@ -1701,6 +1726,12 @@ export class EditorView {
                     // 502/503) is retried a couple of times; nothing was generated, so it costs nothing.
                     for (let attempt = 0; ; attempt++) {
                         run.requests = (run.requests ?? 0) + 1;
+                        this.requestMeasure = {
+                            chars: ids.reduce((n, id) => n + String(applier.rawTexts[id] ?? '').length, 0),
+                            sentAt: Date.now(),
+                            batch: run.batches.length > 1 ? `${b + 1}/${run.batches.length}` : '',
+                            cont: cont > 0,
+                        };
                         try {
                             raw = await callModel({
                                 messages, responseLength: req.responseLength, signal: this.abort.signal, profileId: req.profileId,
@@ -1709,8 +1740,10 @@ export class EditorView {
                                 onProgress: sync,
                                 stallMs: this.stallMs(),
                             });
+                            this.logRequest(run, true);
                             break;
                         } catch (err) {
+                            if (!(err instanceof GenerationCancelled)) this.logRequest(run, false, err);
                             const transient = !(err instanceof GenerationCancelled) && !stats.chunks && /HTTP 50[23]\b/.test(err.message);
                             if (transient && attempt < RETRY_DELAYS.length) {
                                 const wait = RETRY_DELAYS[attempt];
@@ -1850,7 +1883,12 @@ export class EditorView {
     async onRunFailed(run, err, raw, seconds, stream) {
         const cancelled = err instanceof GenerationCancelled;
         let message = cancelled ? '推敲を中断しました。' : err.message;
-        if (!cancelled && seconds >= 1) message += `\n\n（送信から約${Math.round(seconds)}秒後）`;
+        const m = this.lastMeasure;
+        if (!cancelled && m && !m.ok) {
+            message += `\n\nこの依頼では推敲範囲 ${m.chars.toLocaleString()}文字を送り、送信から約${m.seconds}秒後に失敗しました。`;
+            const v = suggestBatchChars(m);
+            if (v) message += `1回を約${TARGET_SECONDS}秒に収める目安は「一度に推敲する量」${v.toLocaleString()}文字です（修正対象の欄の「この値を設定」で設定できます）。`;
+        } else if (!cancelled && seconds >= 1) message += `\n\n（送信から約${Math.round(seconds)}秒後）`;
         const progress = run.received.length > 0 || run.batchIndex > 0;
         const fatal = /検証エラー|履歴が変更/.test(err.message);
         // A reply was paid for even when no edit could be read: it is kept, never thrown away.
@@ -1875,7 +1913,9 @@ export class EditorView {
             toast('warning', `${cancelled ? '中断しました' : '推敲が途中で止まりました'}。ここまでの${n}件の修正は本文に反映済み（未確定）です。続きから再開できます。`, { title: cancelled ? '推敲を中断' : '推敲が途中で止まりました' });
             return;
         }
-        // Nothing usable arrived: the text stays exactly as before.
+        // Nothing usable arrived: the text stays exactly as before. The failed
+        // request is kept with the scene (saved below), for the size hint.
+        if (!cancelled && m && !m.ok) this.scene.lastFailedRequest = m;
         try {
             if (fatal || this.session.isDirty()) await this.session.resetDraft();
             else await this.session.setPendingRun(null);
@@ -1904,6 +1944,7 @@ export class EditorView {
         const all = [...(run.changes ?? []), ...(run.batchChanges ?? [])];
         const added = all.filter((c) => !c.carried);
         const changes = continued ? [...(continued.changes ?? []), ...added] : added;
+        delete this.scene.lastFailedRequest;
         const stopNote = '推敲が途中で止まった時点';
         const warnings = [...(continued ? (continued.warnings ?? []).filter((w) => !String(w).startsWith(stopNote)) : []), ...(run.warnings ?? []), ...(run.batchWarnings ?? [])];
         let resume = null;
@@ -1954,6 +1995,7 @@ export class EditorView {
                 edits: changes.length, requests: (continued.stats?.requests ?? 0) + (run.requests ?? 0), resumes: (continued.stats?.resumes ?? 0) + (run.resumes ?? 0), complete,
             },
             durationMs: (continued.durationMs ?? 0) + (run.durationMs ?? 0),
+            requestLog: [...(continued.requestLog ?? []), ...(run.requestLog ?? [])],
             resume: resume ?? undefined,
         }) : await this.session.addVersion(texts, {
             type: 'ai',
@@ -1967,6 +2009,7 @@ export class EditorView {
                 edits: changes.length, requests: run.requests ?? 0, resumes: run.resumes ?? 0, complete,
             },
             durationMs: run.durationMs ?? 0,
+            requestLog: run.requestLog ?? [],
             ...(resume ? { resume } : {}),
         });
         st.viewRef = 'draft';
@@ -2023,6 +2066,72 @@ export class EditorView {
     stallMs() {
         const v = Number(this.settings.stallSeconds);
         return (Number.isFinite(v) && v > 0 ? v : 90) * 1000;
+    }
+
+    /** Records the request that just ended (characters sent, seconds, result). */
+    logRequest(run, ok, err = null) {
+        const m = this.requestMeasure;
+        if (!m) return;
+        this.requestMeasure = null;
+        const entry = { at: Date.now(), chars: m.chars, seconds: Math.round((Date.now() - m.sentAt) / 1000), ok };
+        if (m.batch) entry.batch = m.batch;
+        if (m.cont) entry.cont = true;
+        if (!ok && err) entry.error = truncate(String(err.message ?? err).split('\n')[0], 100);
+        (run.requestLog ??= []).push(entry);
+        this.lastMeasure = entry;
+    }
+
+    /**
+     * The requests of one refinement (a version, or the pending run): each
+     * with characters sent, seconds and result. Versions made before 1.9.9
+     * have no per-request record; their totals are shown instead.
+     */
+    renderRequestLog(v) {
+        const log = Array.isArray(v.requestLog) ? v.requestLog : null;
+        const row = (e, i) => {
+            const v2 = suggestBatchChars(e);
+            return h('li', null,
+                `${i + 1}回目${e.batch ? `（分割 ${e.batch}）` : ''}${e.cont ? '（自動の続き）' : ''} · ${formatDate(e.at)} · ${e.chars.toLocaleString()}文字 · ${e.seconds}秒 · ${e.ok ? '完了' : `失敗${e.error ? `: ${e.error}` : ''}`}`,
+                v2 ? h('div.sv-reasons__text', null,
+                    `1回を約${TARGET_SECONDS}秒に収める目安: 「一度に推敲する量」${v2.toLocaleString()}文字 `,
+                    button(this.batchBudget() === v2 ? '設定済み' : 'この値を設定', { size: 'sm', disabled: this.batchBudget() === v2, onClick: () => this.applyBatchChars(v2) })) : null);
+        };
+        if (log?.length) {
+            return h('details.sv-ver__details', v.open ? { open: true } : null,
+                h('summary', null, `依頼の記録（${log.length}回）`),
+                h('ol.sv-reasons', null, log.map(row)));
+        }
+        // Older versions: totals, and the characters of the targeted text before the refinement.
+        const sizeEl = h('span', null, '…');
+        const el = h('details.sv-ver__details', null,
+            h('summary', null, '依頼の記録'),
+            h('ul.sv-reasons', null,
+                h('li', null, '推敲範囲: ', sizeEl, ` · 依頼 ${v.stats?.requests ?? '?'}回 · 合計 ${v.durationMs ? `${Math.round(v.durationMs / 1000)}秒` : '記録なし'}`),
+                h('li.sv-muted', null, '依頼ごとの文字数・秒数は、1.9.9 以降の推敲から記録されます。')));
+        el.addEventListener('toggle', async () => {
+            if (!el.open || sizeEl.dataset.done) return;
+            sizeEl.dataset.done = '1';
+            try {
+                const source = v.resume?.sourceVersionId ?? v.parentId;
+                const texts = source ? await this.session.getTexts(source) : null;
+                const ids = (v.target?.messageIds ?? this.session.ids).filter((id) => this.session.ids.includes(id));
+                sizeEl.textContent = texts ? `${ids.reduce((n, id) => n + String(texts[id] ?? '').length, 0).toLocaleString()}文字` : '不明';
+            } catch {
+                sizeEl.textContent = '不明';
+            }
+        });
+        return el;
+    }
+
+    /** Sets "一度に推敲する量" from a suggestion. */
+    applyBatchChars(value) {
+        this.settings.batchChars = value;
+        this.app.deps.saveSettings();
+        const input = document.getElementById('sv_batch_chars');
+        if (input) input.value = String(value);
+        toast('success', `「一度に推敲する量」を ${value.toLocaleString()}文字にしました。次の推敲から分割して送ります。`);
+        this.updateRefineControls();
+        this.renderSide?.();
     }
 
     /** Characters of target text per request (0 = no splitting). */
