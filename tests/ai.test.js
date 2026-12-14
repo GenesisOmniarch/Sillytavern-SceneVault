@@ -122,3 +122,15 @@ test('preset reasoning effort: SillyTavern values → endpoint values; only Cust
     assert.deepEqual(await reasoningPayload('minimal', { source: 'openrouter' }), {});
     assert.deepEqual(await reasoningPayload('', { source: 'custom' }), {});
 });
+
+
+test('request timing: only the attempt that succeeded counts', async () => {
+    const { successSeconds, longestAttemptSeconds } = await import('../src/timing.js');
+    const retry = { history: [{ seconds: 120 }, { seconds: 10, waitSeconds: 2 }] };
+    assert.equal(successSeconds(400, retry), 268);
+    assert.equal(successSeconds(400, null), 400);
+    assert.equal(successSeconds(5, retry), 0);
+    assert.equal(longestAttemptSeconds(900, { history: [{ seconds: 300 }, { seconds: 250 }] }), 300);
+    assert.equal(longestAttemptSeconds(310.4, null), 310);
+});
+

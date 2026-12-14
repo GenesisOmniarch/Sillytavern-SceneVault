@@ -15,7 +15,7 @@ import { h, icon, toast, openDialog, tagInput, applyThemeClass } from './src/ui/
 import { formatDate, parseTags, truncate } from './src/util.js';
 import { listProfiles, listPresetNames, PRESET_CURRENT, PRESET_NONE, CONNECTION_CURRENT } from './src/connection.js';
 
-const VERSION = '1.9.15';
+const VERSION = '1.9.16';
 
 const DEFAULT_SETTINGS = Object.freeze({
     storage: 'server',
@@ -321,7 +321,7 @@ function addSettingsPanel() {
         refreshTheme();
     });
 
-    const batchInput = h('input.text_pole', { type: 'number', min: 0, step: 500, value: s.batchChars });
+    const batchInput = h('input.text_pole', { id: 'sv_batch_chars', type: 'number', min: 0, step: 500, value: s.batchChars });
     batchInput.addEventListener('change', () => {
         s.batchChars = Math.max(0, parseInt(batchInput.value, 10) || 0);
         batchInput.value = s.batchChars;

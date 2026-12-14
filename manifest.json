@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "GenesisOmniarch",
-    "version": "1.9.15",
+    "version": "1.9.16",
     "homePage": "https://github.com/GenesisOmniarch/Sillytavern-SceneVault",
     "auto_update": true,
     "minimum_client_version": "1.12.0"
