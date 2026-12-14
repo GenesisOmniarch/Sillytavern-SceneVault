@@ -192,3 +192,27 @@ test('an empty stream says what is known, and Tool Delivery\'s reason when it se
     );
     delete globalThis.ToolDelivery;
 });
+
+test('Tool Delivery gave up: each attempt\'s real result is shown', async () => {
+    const retry = {
+        attempts: 3,
+        history: [
+            { finish: ['content_filter'], block: [], errors: [], outputTokens: 0, reasoningTokens: 4745 },
+            { finish: [], block: [], errors: ['code 500: Network error, please try again later.'], outputTokens: null, reasoningTokens: null },
+            { finish: ['content_filter'], block: [], errors: [], outputTokens: 0, reasoningTokens: 10203 },
+        ],
+    };
+    const status = { delivered: false, kind: null, seen: false, forced: true, retry };
+    fakeSillyTavern({ reply: streamOf([{ chunk: { text: '', state: {}, toolDelivery: status } }]) });
+    await assert.rejects(
+        callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, stream: true }),
+        (err) => {
+            assert.match(err.message, /Tool Delivery が3回送りましたが/);
+            assert.match(err.message, /1回目: 終了理由 content_filter・出力 0・推論 4745トークン/);
+            assert.match(err.message, /2回目: エラー（code 500: Network error/);
+            assert.match(err.message, /最後の回の終了理由（content_filter）: 接続先の安全フィルターが出力を止めました。/);
+            assert.doesNotMatch(err.message, /可能性/);
+            return true;
+        },
+    );
+});

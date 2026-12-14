@@ -282,9 +282,33 @@ export function toolDeliveryEmptyReason(status) {
         return 'AIの応答（Tool Delivery 拡張の write_reply）が途中で途切れたため、本文を取り出せませんでした。Tool Delivery 拡張の「途中で切れた返答を救済する」をオンにすると、途切れる前までの部分を受け取れます。';
     }
     if (status.forced) {
-        return 'AIが write_reply（Tool Delivery 拡張）を呼ばずに、空の応答を返しました。送り直しの経過は Tool Delivery のデバッグログ（request from SceneVault の行）に記録されています。送り直しの回数は Tool Delivery の「送り直す上限回数」で増やせます。';
+        const retry = toolDeliveryRetryNote(status.retry);
+        return `AIが write_reply（Tool Delivery 拡張）を呼ばずに、空の応答を返しました。${retry || '送り直しの経過は Tool Delivery のデバッグログ（request from SceneVault の行）に記録されています。'}`;
     }
     return null;
+}
+
+/**
+ * What Tool Delivery's verify & retry got back on each attempt before it
+ * gave up (Tool Delivery 0.5.5+), as the provider reported it; '' without it.
+ * @param {{attempts: number, history: Array<{finish: string[], block: string[], errors: string[], outputTokens: number|null, reasoningTokens: number|null}>}|null|undefined} retry
+ */
+export function toolDeliveryRetryNote(retry) {
+    if (!retry || !Array.isArray(retry.history) || !retry.history.length) return '';
+    const one = (h) => {
+        const reasons = [...(h.finish ?? []), ...(h.block ?? [])].filter(Boolean);
+        let text = h.errors?.length ? `エラー（${h.errors[0]}）` : reasons.length ? `終了理由 ${reasons.join('/')}` : '終了理由なし';
+        const tokens = [];
+        if (h.outputTokens != null) tokens.push(`出力 ${h.outputTokens}`);
+        if (h.reasoningTokens != null) tokens.push(`推論 ${h.reasoningTokens}`);
+        if (tokens.length) text += `・${tokens.join('・')}トークン`;
+        return text;
+    };
+    const list = retry.history.map((h, i) => `${i + 1}回目: ${one(h)}`).join('、');
+    const last = retry.history.at(-1);
+    const lastReasons = [...(last.finish ?? []), ...(last.block ?? [])].join(' / ');
+    const hint = lastReasons ? BLOCK_HINTS.find(([re]) => re.test(lastReasons))?.[1] ?? '' : '';
+    return `Tool Delivery が${retry.attempts ?? retry.history.length}回送りましたが、どの回も write_reply の呼び出しは返りませんでした（${list}）。${hint ? `最後の回の終了理由（${lastReasons}）: ${hint}` : ''}`;
 }
 
 /**
@@ -337,7 +361,7 @@ async function readStream(result, signal, onProgress, stallMs = 0, marked = fals
 }
 
 const BLOCK_HINTS = [
-    [/content_filter|safety|prohibited|blocklist|spii|block/i, 'AIの安全フィルターによってブロックされました。'],
+    [/content_filter|safety|prohibited|blocklist|spii|block/i, '接続先の安全フィルターが出力を止めました。'],
     [/recitation/i, '既存の文章の「復唱」と判定されてブロックされました（Gemini の RECITATION）。'],
     [/length|max_tokens/i, '応答トークン数の上限に達しました。'],
 ];
