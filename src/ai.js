@@ -170,33 +170,6 @@ export function continuationMessages(doneText) {
     ];
 }
 
-/**
- * A request's messages with the continuation of an interrupted reply.
- * Through Tool Delivery the reply is a write_reply call, so the edits already
- * received are not shown as a plain-text AI turn: a model copies that turn
- * and answers in plain text again, which Tool Delivery's verify & retry can
- * only reject over and over. They go into the last user message instead,
- * and the request keeps the shape of the first one.
- * @param {object[]} messages the request's prompt
- * @param {string} doneText edit blocks already received (canonical format)
- * @param {{toolDelivery?: boolean}} [opts]
- */
-export function withContinuation(messages, doneText, { toolDelivery = false } = {}) {
-    if (!toolDelivery) return [...messages, ...continuationMessages(doneText)];
-    const note = [
-        '【続きの出力】前回の出力は途中で途切れました。前回すでに出力した修正は次のとおりです（本文に反映済み）。',
-        '<already_output>',
-        doneText,
-        '</already_output>',
-        'この続きから、同じ形式で残りの修正だけを出力してください。上の修正は繰り返さないでください。すべて出力し終えたら最後に <done/> と書いてください。',
-    ].join('\n');
-    const last = messages.at(-1);
-    if (last?.role === 'user' && typeof last.content === 'string') {
-        return [...messages.slice(0, -1), { ...last, content: `${last.content}\n\n${note}` }];
-    }
-    return [...messages, { role: 'user', content: note }];
-}
-
 /** Rough token estimate good enough for warnings (CJK ≈ 1 token / char). */
 export function estimateTokens(text) {
     const cjk = (text.match(/[　-鿿豈-﫿＀-￯]/g) ?? []).length;

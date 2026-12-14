@@ -5,7 +5,7 @@
 
 import { h, icon, button, iconButton, toggleSwitch, segmented, toast, confirmDialog, openDialog, openPopover, closePopover, openMenu, checkControl } from './dom.js';
 import { computeHunks, revertHunk } from '../diff.js';
-import { buildPrompt, splitBatches, callModel, reasoningPayload, presetReasoningEffort, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, withContinuation, toolDeliveryMark, profileUsesChatCompletion, GenerationCancelled } from '../ai.js';
+import { buildPrompt, splitBatches, callModel, reasoningPayload, presetReasoningEffort, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, continuationMessages, toolDeliveryMark, profileUsesChatCompletion, GenerationCancelled } from '../ai.js';
 import { EditApplier, EditStream, explainNoEdits, parseEdits, serializeEdits } from '../edits.js';
 import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
 import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData, describeRoute, listProfiles, CONNECTION_CURRENT, PRESET_CURRENT } from '../connection.js';
@@ -1627,7 +1627,7 @@ export class EditorView {
                     }
                     // A resumed request repeats the same prompt, then the edits already received.
                     const prior = run.received.length;
-                    const messages = prior ? withContinuation(req.messages, serializeEdits(run.received), { toolDelivery: req.toolDelivery }) : req.messages;
+                    const messages = prior ? [...req.messages, ...continuationMessages(serializeEdits(run.received))] : req.messages;
                     this.lastRequest = { ...req, messages };
                     // Edits replayed from an earlier attempt (regex output may differ slightly).
                     for (const id of applier.changedIds()) this.session.setDraftText(id, applier.build(id).text);
@@ -2046,7 +2046,7 @@ export class EditorView {
                 // What "resume" would send.
                 batches = run.batches;
                 req = await this.buildBatchRequest(run, run.batchIndex);
-                if (run.received.length) req.messages = withContinuation(req.messages, serializeEdits(run.received), { toolDelivery: req.toolDelivery });
+                if (run.received.length) req.messages = [...req.messages, ...continuationMessages(serializeEdits(run.received))];
             } else {
                 const targetIds = this.targetIds();
                 const baseTexts = { ...this.session.draft };
