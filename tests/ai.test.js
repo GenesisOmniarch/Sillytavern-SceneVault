@@ -137,3 +137,13 @@ test('request timing: log and suggested amount per request', async () => {
     assert.equal(suggestBatchChars({ chars: 400, seconds: 600, ok: false }), null);
     assert.equal(suggestBatchChars({ chars: 3000, seconds: 3000, ok: false }), 500);
 });
+
+test('request timing: only the attempt that succeeded counts', async () => {
+    const { successSeconds, longestAttemptSeconds } = await import('../src/timing.js');
+    const retry = { history: [{ seconds: 120 }, { seconds: 10, waitSeconds: 2 }] };
+    assert.equal(successSeconds(400, retry), 268);
+    assert.equal(successSeconds(400, null), 400);
+    assert.equal(successSeconds(5, retry), 0);
+    assert.equal(longestAttemptSeconds(900, { history: [{ seconds: 300 }, { seconds: 250 }] }), 300);
+    assert.equal(longestAttemptSeconds(310.4, null), 310);
+});
