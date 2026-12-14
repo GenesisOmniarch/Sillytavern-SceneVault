@@ -853,10 +853,20 @@ export class EditorView {
                 ? `途中の推敲: 残り ${count}回（${sizeText}で分けたまま）`
                 : `途中の推敲: 残り ${left.chars.toLocaleString()}文字 · ${sizeText} → 続きを ${count}回に分けて送ります（受信済みの修正はそのまま）`);
         }
-        // Measured facts only: the last failed request of this scene.
-        const m = (this.lastMeasure && !this.lastMeasure.ok ? this.lastMeasure : null) ?? this.scene.lastFailedRequest ?? null;
+        // Measured facts only: the latest request of this scene, successful or not.
+        const m = this.lastMeasure ?? this.scene.lastRequest ?? (this.scene.lastFailedRequest ? { ...this.scene.lastFailedRequest, ok: false } : null);
         if (!m) return line;
-        return h('div', null, line, h('p.sv-small', null, `前回失敗した依頼: 推敲範囲 ${m.chars.toLocaleString()}文字を送り、送信から約${m.seconds}秒後に失敗（${formatDate(m.at)}）。`));
+        const facts = [
+            m.batch ? `分割 ${m.batch}${m.cont ? '（自動の続き）' : ''}` : m.cont ? '自動の続き' : '',
+            `入力 ${m.chars.toLocaleString()}文字`,
+            m.out != null ? `出力 ${m.out.toLocaleString()}文字` : '',
+            m.reasoning != null ? `推論 ${m.reasoning.toLocaleString()}文字` : '',
+            m.ok ? `${m.seconds}秒` : `送信から約${m.seconds}秒後に失敗`,
+            formatDate(m.at),
+        ].filter(Boolean).join(' · ');
+        return h('div', null, line,
+            h('p.sv-small', null, `前回の依頼（${m.ok ? '成功' : '失敗'}）: ${facts}`),
+            !m.ok && m.error ? h('p.sv-muted.sv-small', null, `エラー: ${m.error}`) : null);
     }
 
     updateRefineControls() {
@@ -1796,7 +1806,7 @@ export class EditorView {
                             this.logRequest(run, true, null, { out: String(raw ?? '').length, reasoning: stats.reasoning ?? 0 });
                             break;
                         } catch (err) {
-                            if (!(err instanceof GenerationCancelled)) this.logRequest(run, false, err);
+                            if (!(err instanceof GenerationCancelled)) this.logRequest(run, false, err, { out: stats.chars ?? 0, reasoning: stats.reasoning ?? 0 });
                             const transient = !(err instanceof GenerationCancelled) && !stats.chunks && /HTTP 50[23]\b/.test(err.message);
                             if (transient && attempt < RETRY_DELAYS.length) {
                                 const wait = RETRY_DELAYS[attempt];
@@ -1968,7 +1978,6 @@ export class EditorView {
         }
         // Nothing usable arrived: the text stays exactly as before. The failed
         // request is kept with the scene (saved below), for the size hint.
-        if (!cancelled && m && !m.ok) this.scene.lastFailedRequest = m;
         try {
             if (fatal || this.session.isDirty()) await this.session.resetDraft();
             else await this.session.setPendingRun(null);
@@ -1997,7 +2006,6 @@ export class EditorView {
         const all = [...(run.changes ?? []), ...(run.batchChanges ?? [])];
         const added = all.filter((c) => !c.carried);
         const changes = continued ? [...(continued.changes ?? []), ...added] : added;
-        delete this.scene.lastFailedRequest;
         const stopNote = '推敲が途中で止まった時点';
         const warnings = [...(continued ? (continued.warnings ?? []).filter((w) => !String(w).startsWith(stopNote)) : []), ...(run.warnings ?? []), ...(run.batchWarnings ?? [])];
         let resume = null;
@@ -2150,6 +2158,9 @@ export class EditorView {
         if (!ok && err) entry.error = truncate(String(err.message ?? err).split('\n')[0], 100);
         if (ok) (run.requestLog ??= []).push(entry);
         this.lastMeasure = entry;
+        // The latest request of the scene, successful or not (saved with the scene).
+        this.scene.lastRequest = entry;
+        delete this.scene.lastFailedRequest;
     }
 
     /**
