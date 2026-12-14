@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { callModel, toolDeliveryMark, profileUsesChatCompletion, toolDeliveryEmptyReason, EmptyResponseError, StreamStalledError } from '../src/ai.js';
+import { callModel, withContinuation, toolDeliveryMark, profileUsesChatCompletion, toolDeliveryEmptyReason, EmptyResponseError, StreamStalledError } from '../src/ai.js';
 import { createSceneFromChat, isToolCallRecord } from '../src/model.js';
 
 const MESSAGES = [{ role: 'user', content: 'task' }];
@@ -150,4 +150,23 @@ test('tool-delivery empty reasons', () => {
     assert.match(toolDeliveryEmptyReason({ delivered: false, kind: null, seen: false, forced: true }), /write_reply（Tool Delivery 拡張）を呼ばずに/);
     // tool-delivery 0.4.0 sent only { delivered, kind }: no explanation, the usual message is used.
     assert.equal(toolDeliveryEmptyReason({ delivered: false, kind: null }), null);
+});
+
+test('resume through Tool Delivery: earlier edits go into the user turn, not a plain-text AI turn', () => {
+    const prompt = [{ role: 'system', content: 'sys' }, { role: 'user', content: 'task' }];
+    const done = '<edit>\n<before>a</before>\n<after>b</after>\n</edit>';
+    const plain = withContinuation(prompt, done);
+    assert.deepEqual(plain.map((m) => m.role), ['system', 'user', 'assistant', 'user']);
+    assert.equal(plain[2].content, done);
+
+    const td = withContinuation(prompt, done, { toolDelivery: true });
+    assert.deepEqual(td.map((m) => m.role), ['system', 'user']);
+    assert.ok(td[1].content.startsWith('task\n\n'));
+    assert.ok(td[1].content.includes(done));
+    assert.match(td[1].content, /<done\/>/);
+    assert.equal(prompt[1].content, 'task', 'the prompt itself is not changed');
+
+    // A prompt that does not end with a user message gets one.
+    const td2 = withContinuation([{ role: 'system', content: 'sys' }], done, { toolDelivery: true });
+    assert.deepEqual(td2.map((m) => m.role), ['system', 'user']);
 });
