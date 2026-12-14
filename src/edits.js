@@ -259,9 +259,11 @@ export class EditApplier {
      * @param {Record<string,string>} p.rawTexts   texts the request was based on
      * @param {Record<string,string>|null} [p.sentTexts] the same texts as sent
      * @param {string[]} p.targetIds
+     * @param {Record<string,[number,number]>|null} [p.ranges] per message, the only part (in the sent text) edits may change
      */
-    constructor({ scene, rawTexts, sentTexts = null, targetIds }) {
+    constructor({ scene, rawTexts, sentTexts = null, targetIds, ranges = null }) {
         this.scene = scene;
+        this.ranges = ranges ?? {};
         this.rawTexts = rawTexts;
         this.sentTexts = sentTexts ?? rawTexts;
         this.target = new Set(targetIds);
@@ -290,7 +292,7 @@ export class EditApplier {
     resolve(edit, partial = false) {
         const n = Number(edit.num);
         const named = Number.isInteger(n) && n > 0 ? this.scene.messages[n - 1] ?? null : null;
-        const at = (m) => this.locate(this.sentTexts[m.id] ?? '', edit, this.spans.get(m.id) ?? [], this.lastStart.get(m.id) ?? 0, partial);
+        const at = (m) => this.locate(this.sentTexts[m.id] ?? '', edit, this.spans.get(m.id) ?? [], this.lastStart.get(m.id) ?? 0, partial, this.ranges[m.id] ?? null);
         // A number, when the AI wrote one, is only a hint.
         if (named && this.target.has(named.id)) {
             const loc = at(named);
@@ -340,6 +342,7 @@ export class EditApplier {
         const index = this.scene.messages.indexOf(msg) + 1;
         edit.num = index;
         const spans = this.spans.get(msg.id) ?? [];
+        if (loc === 'outside') return reject(`メッセージ #${index}: 修正箇所「${shown}」が今回推敲する範囲の外にあるため、この修正は反映していません。`, msg.id);
         if (loc === 'overlap') return reject(`メッセージ #${index}: 修正箇所「${shown}」が別の修正と重なっているため、この修正は反映していません。`, msg.id);
         spans.push({ ...loc.span, seq: this.seq++ });
         spans.sort((a, b) => a.start - b.start || a.seq - b.seq);
@@ -351,9 +354,10 @@ export class EditApplier {
     }
 
     /** Finds where an edit applies; returns the minimal changed span. */
-    locate(sent, edit, spans, from, partial = false) {
+    locate(sent, edit, spans, from, partial = false, range = null) {
         const { before, after } = edit;
         if (!before) {
+            if (range) return null;
             // Only an empty message can take an edit without an anchor.
             if (sent.trim()) return null;
             return { span: { start: 0, end: sent.length, text: after }, matchStart: 0 };
@@ -388,6 +392,11 @@ export class EditApplier {
             }
         }
         if (!candidates.length) return null;
+        if (range) {
+            const inside = candidates.filter((c) => c.start >= range[0] && c.end <= range[1]);
+            if (!inside.length) return 'outside';
+            candidates = inside;
+        }
 
         const same = (c) => spans.some((x) => x.start === c.start && x.end === c.end && x.text === text);
         if (candidates.some(same) && candidates.every((c) => same(c) || overlaps(spans, c.start, c.end))) return 'duplicate';
@@ -397,7 +406,7 @@ export class EditApplier {
         let { start, end } = pick;
         // Deleting a whole line also removes its line break (the tags cannot carry it).
         if (!text && end > start && (start === 0 || sent[start - 1] === '\n') && sent[end] === '\n'
-            && !overlaps(spans, start, end + 1)) end += 1;
+            && !overlaps(spans, start, end + 1) && (!range || end + 1 <= range[1])) end += 1;
         return { span: { start, end, text }, matchStart: pick.matchStart };
     }
 

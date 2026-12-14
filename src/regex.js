@@ -94,6 +94,18 @@ function mapPoint(map, p) {
     return map.length ? map[map.length - 1].newEnd : 0;
 }
 
+/**
+ * Maps a range of a raw message text to the same range of its regexed text.
+ * @returns {[number, number]}
+ */
+export function mapRawRange(raw, regexed, start, end) {
+    if (raw === regexed) return [start, end];
+    const map = spans(raw, regexed);
+    const a = start === 0 ? 0 : mapPoint(map, start);
+    const b = end === raw.length ? regexed.length : mapPoint(map, end);
+    return [Math.min(a, b), Math.max(a, b)];
+}
+
 /** Maps a range of the prompt text if the AI left it untouched. */
 function mapRange(map, start, end) {
     for (const s of map) {

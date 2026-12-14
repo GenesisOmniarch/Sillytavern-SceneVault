@@ -5,12 +5,12 @@
 
 import { h, icon, button, iconButton, toggleSwitch, segmented, toast, confirmDialog, openDialog, openPopover, closePopover, openMenu, checkControl } from './dom.js';
 import { computeHunks, revertHunk } from '../diff.js';
-import { buildPrompt, splitBatches, callModel, reasoningPayload, presetReasoningEffort, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, continuationMessages, toolDeliveryMark, profileUsesChatCompletion, GenerationCancelled } from '../ai.js';
+import { buildPrompt, planBatches, callModel, reasoningPayload, presetReasoningEffort, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, continuationMessages, toolDeliveryMark, profileUsesChatCompletion, GenerationCancelled } from '../ai.js';
 import { EditApplier, EditStream, explainNoEdits, parseEdits, serializeEdits } from '../edits.js';
 import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
 import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData, describeRoute, listProfiles, CONNECTION_CURRENT, PRESET_CURRENT } from '../connection.js';
 import { formatDate, formatRelative, truncate, debounce } from '../util.js';
-import { promptTexts as regexPromptTexts } from '../regex.js';
+import { promptTexts as regexPromptTexts, mapRawRange } from '../regex.js';
 import { successSeconds, longestAttemptSeconds } from '../timing.js';
 
 /** Waits before retrying a failed connection (ms). */
@@ -840,7 +840,7 @@ export class EditorView {
         const texts = this.session.draft;
         const chars = ids.reduce((n, id) => n + String(texts[id] ?? '').length, 0);
         const budget = this.batchBudget();
-        const parts = budget > 0 ? splitBatches(ids, texts, budget).length : 1;
+        const parts = budget > 0 ? planBatches(ids, texts, budget).batches.length : 1;
         const line = h('p.sv-muted.sv-small', null, `推敲範囲: ${chars.toLocaleString()}文字 · ${budget > 0 ? `「一度に推敲する量」${budget.toLocaleString()}文字 → ${parts}回に分けて送ります` : '分割なし（「一度に推敲する量」0）'}`);
         // Measured facts only: the last failed request of this scene.
         const m = (this.lastMeasure && !this.lastMeasure.ok ? this.lastMeasure : null) ?? this.scene.lastFailedRequest ?? null;
@@ -1181,14 +1181,19 @@ export class EditorView {
         await this.executeRun(run);
     }
 
-    newRun({ targetIds, method, instruction, batches = null }) {
+    newRun({ targetIds, method, instruction, batches = null, parts = null }) {
+        const plan = batches ? { batches, parts: parts ?? batches.map(() => null) } : planBatches(targetIds, this.session.headTexts, this.batchBudget());
         return {
             baseVersionId: this.scene.headVersionId,
             method,
             instruction,
             targetIds,
             // Optional splitting of very long scenes (0 = one request).
-            batches: batches ?? splitBatches(targetIds, this.session.headTexts, this.batchBudget()),
+            batches: plan.batches,
+            // A long message cut into pieces: the piece each batch refines (null = whole messages).
+            parts: plan.parts,
+            // Text of a cut message when its current piece started (after the earlier pieces).
+            partBase: null,
             batchIndex: 0,
             received: [],
             batchChanges: [],
@@ -1252,6 +1257,7 @@ export class EditorView {
             run.batchChanges = [];
             run.batchWarnings = [];
             run.batchIndex++;
+            this.notePartBase(run);
             await this.finishRun(run, true, bestText);
             return added;
         }
@@ -1368,13 +1374,16 @@ export class EditorView {
         const targetIds = (v.target?.messageIds ?? ids).filter((id) => ids.includes(id));
         const edits = v.resume?.edits ?? (v.changes ?? []).map((c) => ({ num: ids.indexOf(c.messageId) + 1, before: c.before, after: c.after, reason: c.reason ?? '' }));
         const keep = v.resume?.batches?.length > 1 && v.resume.batches.flat().every((id) => ids.includes(id));
-        const run = this.newRun({ targetIds, method: v.method ?? 'auto', instruction: v.instruction ?? '', batches: keep ? v.resume.batches : [targetIds] });
+        const run = this.newRun({ targetIds, method: v.method ?? 'auto', instruction: v.instruction ?? '', batches: keep ? v.resume.batches : [targetIds], parts: keep ? v.resume.parts ?? null : null });
         if (keep) run.batchIndex = Math.min(v.resume.batchIndex ?? 0, run.batches.length - 1);
+        if (keep) run.partBase = v.resume.partBase ?? null;
         run.sourceVersionId = v.resume?.sourceVersionId ?? v.parentId;
         run.continuesVersionId = v.id;
         // Edits of earlier batches are already in the texts; only the current batch is replayed.
         const current = new Set(run.batches[run.batchIndex]);
-        run.received = edits.filter((e) => current.has(ids[e.num - 1])).map((e) => ({ ...e, carried: true }));
+        // The edits of the current batch (recorded since 1.9.17; earlier: those of its messages).
+        const own = keep && Array.isArray(v.resume.current) ? v.resume.current : edits.filter((e) => current.has(ids[e.num - 1]));
+        run.received = own.map((e) => ({ ...e, carried: true }));
         run.resumes = 1;
         this.state.diffOn = true;
         this.state.baseRef = 'prev';
@@ -1437,8 +1446,15 @@ export class EditorView {
         // Earlier batches: their refined text (draft). This batch: as it was before the run.
         const base = { ...this.session.draft };
         for (const id of ids) base[id] = head[id];
-        const req = await this.buildRequest({ targetIds: ids, instruction: run.instruction, baseTexts: base, method: run.method });
-        const applier = new EditApplier({ scene: this.scene, rawTexts: base, sentTexts: req.promptTexts, targetIds: ids });
+        // A piece of a long message: the text after the earlier pieces, and the range of this piece in it.
+        const piece = run.parts?.[b] ?? null;
+        let part = null;
+        if (piece) {
+            if (piece.index > 0) base[piece.id] = run.partBase?.id === piece.id ? run.partBase.text : this.session.draft[piece.id];
+            part = this.partRange(piece, head[piece.id] ?? '', base[piece.id] ?? '');
+        }
+        const req = await this.buildRequest({ targetIds: ids, instruction: run.instruction, baseTexts: base, method: run.method, part });
+        const applier = new EditApplier({ scene: this.scene, rawTexts: base, sentTexts: req.promptTexts, targetIds: ids, ranges: req.part ? { [req.part.id]: req.part.sent } : null });
         if (b === run.batchIndex) for (const e of run.received) applier.add(e);
         if (run.sourceVersionId && b === run.batchIndex && run.received.length && run.received.every((e) => e.carried)) {
             // The replay must give back the committed text exactly, or the continuation would change it.
@@ -1742,7 +1758,7 @@ export class EditorView {
                     for (let attempt = 0; ; attempt++) {
                         run.requests = (run.requests ?? 0) + 1;
                         this.requestMeasure = {
-                            chars: ids.reduce((n, id) => n + String(applier.rawTexts[id] ?? '').length, 0),
+                            chars: req.part ? req.part.end - req.part.start : ids.reduce((n, id) => n + String(applier.rawTexts[id] ?? '').length, 0),
                             sentAt: Date.now(),
                             batch: run.batches.length > 1 ? `${b + 1}/${run.batches.length}` : '',
                             cont: cont > 0,
@@ -1865,6 +1881,7 @@ export class EditorView {
                 run.batchChanges = [];
                 run.batchWarnings = [];
                 run.batchIndex = b + 1;
+                this.notePartBase(run);
                 if (b + 1 < run.batches.length) await this.session.persist();
             }
             run.durationMs = (run.durationMs ?? 0) + (Date.now() - started);
@@ -1972,7 +1989,11 @@ export class EditorView {
             resume = {
                 sourceVersionId: run.sourceVersionId ?? run.baseVersionId,
                 batches: run.batches,
+                parts: run.parts ?? null,
+                partBase: run.partBase ?? null,
                 batchIndex: run.batchIndex,
+                // The edits of the batch that was running (replayed by "continue").
+                current: (run.batchChanges ?? []).map((c) => ({ num: this.session.ids.indexOf(c.messageId) + 1, before: c.before, after: c.after, reason: c.reason ?? '' })),
                 edits: (continued ? changes : all).map((c) => ({ num: this.session.ids.indexOf(c.messageId) + 1, before: c.before, after: c.after, reason: c.reason ?? '' })),
             };
         }
@@ -2156,15 +2177,44 @@ export class EditorView {
     }
 
     /**
+     * Where a piece of a long message is in the text it is refined from. The
+     * earlier pieces only changed the text before it, so the piece and all
+     * that follows are the same as in the text before the run.
+     * @returns {{id:string,start:number,end:number,index:number,count:number}}
+     */
+    partRange(piece, headText, baseText) {
+        const tail = headText.length - piece.start;
+        const start = baseText.length - tail;
+        if (start < 0 || baseText.slice(start) !== headText.slice(piece.start)) {
+            throw new Error(`メッセージ #${this.session.ids.indexOf(piece.id) + 1} の ${piece.index + 1}/${piece.count} 番目の部分を本文の中で特定できませんでした。`);
+        }
+        return { id: piece.id, start, end: start + (piece.end - piece.start), index: piece.index, count: piece.count };
+    }
+
+    /** Before a piece of a long message starts: keeps the message as the earlier pieces left it. */
+    notePartBase(run) {
+        const piece = run.parts?.[run.batchIndex] ?? null;
+        run.partBase = piece && piece.index > 0 ? { id: piece.id, text: this.session.draft[piece.id] ?? '' } : null;
+    }
+
+    /**
      * Builds the request exactly as it will be sent (also used by the preview).
      */
-    async buildRequest({ targetIds, instruction, baseTexts, method = this.state.method }) {
+    async buildRequest({ targetIds, instruction, baseTexts, method = this.state.method, part = null }) {
         // Messages go through SillyTavern's regex scripts exactly as in a normal chat prompt.
         const regex = this.settings.applyRegex === false
             ? { texts: baseTexts, changedIds: [], available: false }
             : await regexPromptTexts(this.scene, baseTexts);
+        // The piece of a long message refined by this request, located in the text as sent.
+        let sentPart = null;
+        if (part) {
+            const raw = baseTexts[part.id] ?? '';
+            const sent = regex.texts[part.id] ?? raw;
+            const range = mapRawRange(raw, sent, part.start, part.end);
+            sentPart = { ...part, sent: range, text: sent.slice(range[0], range[1]) };
+        }
         const { taskText, history } = buildPrompt({
-            scene: this.scene, texts: regex.texts, targetIds, method, instruction,
+            scene: this.scene, texts: regex.texts, targetIds, method, instruction, part: sentPart,
             settings: { systemPrompt: this.settings.systemPrompt, autoGuide: this.settings.autoGuide },
             format: this.settings.sceneFormat || 'history',
         });
@@ -2190,7 +2240,7 @@ export class EditorView {
         const extraPayload = await reasoningPayload(effort, { source, includeBody });
         // Reply through the tool-delivery extension's write_reply (Chat Completion only).
         const toolDelivery = usesChatCompletion && Boolean(toolDeliveryMark());
-        return { messages, profileId, stream, presetData, responseLength, presetName: preset?.name ?? null, toolDelivery, promptTexts: regex.texts, regexChanged: regex.changedIds.length, extraPayload, reasoningEffort: effort, presetEffort, source, presetLive: Boolean(preset?.live), livePreset: Boolean(preset?.live) && (!profileId || source === ctx.chatCompletionSettings?.chat_completion_source) };
+        return { part: sentPart, messages, profileId, stream, presetData, responseLength, presetName: preset?.name ?? null, toolDelivery, promptTexts: regex.texts, regexChanged: regex.changedIds.length, extraPayload, reasoningEffort: effort, presetEffort, source, presetLive: Boolean(preset?.live), livePreset: Boolean(preset?.live) && (!profileId || source === ctx.chatCompletionSettings?.chat_completion_source) };
     }
 
     /** Shows the messages that would be sent for the current settings. */
@@ -2207,8 +2257,11 @@ export class EditorView {
             } else {
                 const targetIds = this.targetIds();
                 const baseTexts = { ...this.session.draft };
-                batches = splitBatches(targetIds, baseTexts, this.batchBudget());
-                req = await this.buildRequest({ targetIds: batches[0] ?? targetIds, instruction: this.state.instruction.trim(), baseTexts });
+                const plan = planBatches(targetIds, baseTexts, this.batchBudget());
+                batches = plan.batches;
+                const piece = plan.parts[0];
+                const part = piece ? this.partRange(piece, baseTexts[piece.id] ?? '', baseTexts[piece.id] ?? '') : null;
+                req = await this.buildRequest({ targetIds: batches[0] ?? targetIds, instruction: this.state.instruction.trim(), baseTexts, part });
             }
             const total = req.messages.reduce((n, m) => n + m.content.length, 0);
             const body = h('div.sv-preview-req', null,

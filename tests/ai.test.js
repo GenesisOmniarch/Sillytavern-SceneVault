@@ -113,6 +113,39 @@ test('targets are split into batches of about the given size, in order', async (
     assert.deepEqual(splitBatches([], texts, 4000), []);
 });
 
+test('a message longer than the budget is refined piece by piece, cut at line breaks', async () => {
+    const { planBatches } = await import('../src/ai.js');
+    const long = `${'あ'.repeat(1000)}\n\n${'い'.repeat(1500)}\n${'う。'.repeat(1500)}\n${'え'.repeat(300)}`;
+    const texts = { a: 'x'.repeat(100), b: long, c: 'y'.repeat(200), d: 'z'.repeat(200) };
+    const { batches, parts } = planBatches(['a', 'b', 'c', 'd'], texts, 2500);
+    assert.deepEqual(batches, [['a'], ['b'], ['b'], ['b'], ['c', 'd']]);
+    assert.equal(parts[0], null);
+    assert.equal(parts[4], null);
+    const pieces = parts.slice(1, 4);
+    assert.deepEqual(pieces.map((p) => p.index), [0, 1, 2]);
+    assert.ok(pieces.every((p) => p.count === 3 && p.id === 'b'));
+    // Pieces cover the message without gaps, end on a line break or a sentence end, and keep to the budget.
+    assert.equal(pieces[0].start, 0);
+    assert.equal(pieces[2].end, long.length);
+    for (let i = 1; i < 3; i++) assert.equal(pieces[i].start, pieces[i - 1].end);
+    for (const p of pieces) {
+        assert.ok(p.end - p.start <= 2500);
+        if (p.end < long.length) assert.match(long.slice(p.end - 1, p.end), /[\n。]/);
+    }
+    // Budget 0: no splitting at all.
+    assert.deepEqual(planBatches(['a', 'b'], texts, 0), { batches: [['a', 'b']], parts: [null] });
+});
+
+test('the prompt for a piece names the piece and quotes it', async () => {
+    const { buildPrompt } = await import('../src/ai.js');
+    const scene = { title: 'T', messages: [{ id: 'a', name: 'A', role: 'user' }, { id: 'b', name: 'B', role: 'assistant' }] };
+    const texts = { a: 'こんにちは。', b: '一行目。\n二行目。\n三行目。' };
+    const { prompt } = buildPrompt({ scene, texts, targetIds: ['b'], method: 'auto', instruction: '', part: { id: 'b', index: 1, count: 3, text: '二行目。\n' } });
+    assert.match(prompt, /メッセージ #2 は長いため3回に分けて推敲します。今回は 2\/3 番目/);
+    assert.match(prompt, /<part>\n二行目。\n\n<\/part>/);
+    assert.match(prompt, /#2 の <part> の範囲の修正箇所だけ/);
+});
+
 test('preset reasoning effort: SillyTavern values → endpoint values; only Custom gets it from SceneVault', async () => {
     const { presetReasoningEffort, reasoningPayload } = await import('../src/ai.js');
     assert.equal(presetReasoningEffort('min'), 'minimal');

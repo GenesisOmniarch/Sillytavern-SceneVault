@@ -197,3 +197,24 @@ test('a continuation that repeats the edits it was sent does not count them agai
     assert.equal(ap.received.length, 2);
     assert.equal(ap.accepted.length, 2);
 });
+
+test('with a range, only edits inside it are applied', () => {
+    const scene = { messages: [{ id: 'a' }] };
+    const text = '一行目です。\n二行目です。\n三行目です。';
+    const start = text.indexOf('二');
+    const end = text.indexOf('三');
+    const ap = new EditApplier({ scene, rawTexts: { a: text }, targetIds: ['a'], ranges: { a: [start, end] } });
+    assert.equal(ap.add({ num: 1, before: '一行目です。', after: '一行目でした。', reason: '' }).ok, false);
+    assert.match(ap.warnings.at(-1), /範囲の外/);
+    assert.equal(ap.add({ num: 1, before: '二行目です。', after: '二行目でした。', reason: '' }).ok, true);
+    assert.equal(ap.add({ num: 1, before: '三行目です。', after: '三行目でした。', reason: '' }).ok, false);
+    assert.equal(ap.texts().texts.a, '一行目です。\n二行目でした。\n三行目です。');
+});
+
+test('with a range, a repeated sentence is taken from inside it', () => {
+    const scene = { messages: [{ id: 'a' }] };
+    const text = '同じ文。\n同じ文。';
+    const ap = new EditApplier({ scene, rawTexts: { a: text }, targetIds: ['a'], ranges: { a: [5, text.length] } });
+    assert.equal(ap.add({ num: 1, before: '同じ文。', after: '違う文。', reason: '' }).ok, true);
+    assert.equal(ap.texts().texts.a, '同じ文。\n違う文。');
+});

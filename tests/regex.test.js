@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { restoreRegexed } from '../src/regex.js';
+import { restoreRegexed, mapRawRange } from '../src/regex.js';
 
 const strip = (s) => s.replace(/<status>[\s\S]*?<\/status>\n?/g, '');
 
@@ -41,4 +41,15 @@ test('a block at the end stays at the end when the AI appends text', () => {
     assert.equal(r.text, '森へ行こう。\n風が吹いた。\n<status>HP</status>');
     const head = '<status>day</status>\n本文。';
     assert.equal(restoreRegexed(head, strip(head), `前置き。${strip(head)}`).text, '<status>day</status>\n前置き。本文。');
+});
+
+test('a range of the raw text maps onto the text as sent', () => {
+    const raw = '一段落目。\n<status>HP 10</status>\n二段落目。\n三段落目。';
+    const sent = strip(raw);
+    const start = raw.indexOf('二');
+    const end = raw.indexOf('三');
+    const [a, b] = mapRawRange(raw, sent, start, end);
+    assert.equal(sent.slice(a, b), '二段落目。\n');
+    assert.deepEqual(mapRawRange(raw, raw, 3, 7), [3, 7]);
+    assert.deepEqual(mapRawRange(raw, sent, end, raw.length), [sent.indexOf('三'), sent.length]);
 });

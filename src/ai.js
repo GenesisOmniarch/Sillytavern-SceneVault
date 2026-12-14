@@ -68,7 +68,7 @@ export function historyHeading(index, m) {
  * @param {'history'|'single'} [p.format]
  * @returns {{systemPrompt: string, prompt: string, taskText: string, history: Array<{role:string,content:string}>}}
  */
-export function buildPrompt({ scene, texts, targetIds, method, instruction, settings = {}, format = SCENE_FORMAT_SINGLE }) {
+export function buildPrompt({ scene, texts, targetIds, method, instruction, settings = {}, format = SCENE_FORMAT_SINGLE, part = null }) {
     const target = new Set(targetIds);
     const total = scene.messages.length;
     const isAll = targetIds.length === total;
@@ -96,7 +96,14 @@ export function buildPrompt({ scene, texts, targetIds, method, instruction, sett
     lines.push('');
     lines.push('# 推敲対象');
     const nums = scene.messages.map((m, i) => (target.has(m.id) ? i + 1 : null)).filter(Boolean);
-    if (isAll) {
+    const partNum = part ? scene.messages.findIndex((m) => m.id === part.id) + 1 : 0;
+    if (part) {
+        lines.push(`メッセージ #${partNum} は長いため${part.count}回に分けて推敲します。今回は ${part.index + 1}/${part.count} 番目の部分として、次の <part> の範囲だけを推敲してください。`);
+        lines.push('<part>');
+        lines.push(part.text);
+        lines.push('</part>');
+        lines.push(`この範囲の外（メッセージ #${partNum} の他の部分、ほかのメッセージ）は前後の文脈として参照するだけで、変更も出力もしないでください。`);
+    } else if (isAll) {
         lines.push(`シーン全体（全${total}件のメッセージ）を推敲してください。`);
     } else {
         lines.push(`メッセージ番号 ${nums.join(', ')} のみを推敲してください（${nums.length}/${total}件）。`);
@@ -122,7 +129,9 @@ export function buildPrompt({ scene, texts, targetIds, method, instruction, sett
         lines.push('</scene>');
     }
     lines.push('');
-    lines.push(`指定の出力形式（修正箇所ごとの <edit>…</edit>、最後に <done/>）で、メッセージ番号 ${nums.join(', ')} の修正箇所だけを出力してください。`);
+    lines.push(part
+        ? `指定の出力形式（修正箇所ごとの <edit>…</edit>、最後に <done/>）で、メッセージ #${partNum} の <part> の範囲の修正箇所だけを出力してください。`
+        : `指定の出力形式（修正箇所ごとの <edit>…</edit>、最後に <done/>）で、メッセージ番号 ${nums.join(', ')} の修正箇所だけを出力してください。`);
 
     const prompt = lines.join('\n');
     const taskText = `${systemPrompt}\n\n---\n\n${prompt}`;
@@ -155,6 +164,96 @@ export function splitBatches(targetIds, texts, budget) {
     }
     if (cur.length) batches.push(cur);
     return batches;
+}
+
+/**
+ * End offsets of the pieces of a long text, cut at line breaks (or, inside a
+ * line longer than the budget, after a sentence end) so that each piece is at
+ * most about `budget` characters.
+ * @returns {number[]} cut positions, the last one being text.length
+ */
+export function cutPoints(text, budget) {
+    const units = [];
+    // Line ends first; then sentence ends inside long lines.
+    const re = /\n+/g;
+    let pos = 0;
+    for (let m = re.exec(text); m; m = re.exec(text)) {
+        units.push(m.index + m[0].length);
+    }
+    units.push(text.length);
+    const ends = [];
+    for (const end of units) {
+        if (end - pos <= budget) {
+            ends.push(end);
+        } else {
+            const line = text.slice(pos, end);
+            const sre = /[。！？!?…]+[」』）)】"'”’]*/g;
+            for (let m = sre.exec(line); m; m = sre.exec(line)) ends.push(pos + m.index + m[0].length);
+            ends.push(end);
+        }
+        pos = end;
+    }
+    const cuts = [];
+    let start = 0;
+    let last = 0;
+    for (const end of [...new Set(ends)].sort((a, b) => a - b)) {
+        if (end <= last) continue;
+        if (end - start > budget && last > start) {
+            cuts.push(last);
+            start = last;
+        }
+        last = end;
+    }
+    if (last > start || !cuts.length) cuts.push(text.length);
+    return cuts.filter((c, i, a) => c > 0 && a.indexOf(c) === i);
+}
+
+/**
+ * Like splitBatches, but a message longer than the budget is refined in
+ * several requests, one piece (cut at line breaks) at a time.
+ * @returns {{batches: string[][], parts: Array<{id:string,start:number,end:number,index:number,count:number}|null>}}
+ */
+export function planBatches(targetIds, texts, budget) {
+    const batches = [];
+    const parts = [];
+    if (!(budget > 0)) {
+        if (targetIds.length) {
+            batches.push([...targetIds]);
+            parts.push(null);
+        }
+        return { batches, parts };
+    }
+    let cur = [];
+    let size = 0;
+    const flush = () => {
+        if (!cur.length) return;
+        batches.push(cur);
+        parts.push(null);
+        cur = [];
+        size = 0;
+    };
+    for (const id of targetIds) {
+        const text = texts[id] ?? '';
+        const len = text.length;
+        if (len > budget) {
+            const cuts = cutPoints(text, budget);
+            if (cuts.length > 1) {
+                flush();
+                let start = 0;
+                cuts.forEach((end, index) => {
+                    batches.push([id]);
+                    parts.push({ id, start, end, index, count: cuts.length });
+                    start = end;
+                });
+                continue;
+            }
+        }
+        if (cur.length && size + len > budget) flush();
+        cur.push(id);
+        size += len;
+    }
+    flush();
+    return { batches, parts };
 }
 
 /**
