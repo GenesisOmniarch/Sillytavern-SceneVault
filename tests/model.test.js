@@ -73,6 +73,27 @@ test('failed save rolls back the in-memory version', async () => {
     assert.equal(s.draft.m1, 'おはよう');
 });
 
+test('continuing the head version updates it in place, no new version', async () => {
+    const { store, scene, backend } = await setup();
+    const s = await new SceneSession(store, scene).load();
+    const v2 = await s.addVersion({ ...s.draft, m1: 'やあ' }, { type: 'ai', changes: [{ messageId: 'm1' }], stats: { complete: false }, resume: { sourceVersionId: scene.versions[0].id } });
+    const updated = await s.updateHeadVersion({ ...s.draft, m2: 'こんにちは' }, { changes: [{ messageId: 'm1' }, { messageId: 'm2' }], stats: { complete: true }, resume: undefined });
+    assert.equal(updated.id, v2.id);
+    assert.equal(scene.versions.length, 2);
+    assert.equal(scene.headVersionId, v2.id);
+    assert.equal(v2.stats.complete, true);
+    assert.ok(!('resume' in v2));
+    assert.equal((await store.getVersionTexts(scene.id, v2.id)).m2, 'こんにちは');
+    assert.equal(s.headTexts.m2, 'こんにちは');
+    assert.ok(!s.isDirty());
+
+    // A failed save puts everything back.
+    backend.fail = true;
+    await assert.rejects(s.updateHeadVersion({ ...s.draft, m3: 'x' }, { stats: { complete: false } }));
+    assert.equal(v2.stats.complete, true);
+    assert.equal(s.headTexts.m3, '今日はいい天気ですね。');
+});
+
 test('export formats contain only text', async () => {
     const { scene } = await setup();
     const txt = formatScene(scene, scene.draft.texts, { format: 'txt', includeNames: true, includeTitle: true });

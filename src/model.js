@@ -274,6 +274,45 @@ export class SceneSession {
         return version;
     }
 
+    /**
+     * Replaces the text and details of the head version (a refinement that
+     * continues the head version completes it instead of adding another).
+     * Fields set to undefined in meta are removed.
+     */
+    async updateHeadVersion(texts, meta) {
+        const version = this.getVersion(this.scene.headVersionId);
+        if (!version) throw new Error('バージョンが見つかりません');
+        const prevTexts = this.headTexts;
+        const snapshot = deepClone({ version, draft: this.scene.draft });
+        snapshot.pending = this.scene.pendingRun;
+        await this.store.putVersionTexts(this.scene.id, version.id, texts);
+        for (const [k, value] of Object.entries(meta)) {
+            if (value === undefined) delete version[k];
+            else version[k] = value;
+        }
+        version.updatedAt = Date.now();
+        delete this.scene.pendingRun;
+        this.scene.draft = { texts: { ...texts }, updatedAt: Date.now() };
+        this.scene.updatedAt = Date.now();
+        this.headTexts = { ...texts };
+        this.saveDebounced.cancel();
+        this.setSaveState('saving');
+        try {
+            await this.store.saveScene(this.scene, { immediateIndex: true });
+            this.setSaveState('saved');
+        } catch (err) {
+            for (const k of Object.keys(version)) delete version[k];
+            Object.assign(version, snapshot.version);
+            this.scene.draft = snapshot.draft;
+            if (snapshot.pending) this.scene.pendingRun = snapshot.pending;
+            this.headTexts = prevTexts;
+            await this.store.putVersionTexts(this.scene.id, version.id, prevTexts).catch(() => { });
+            this.setSaveState('error', err);
+            throw err;
+        }
+        return version;
+    }
+
     /** Commits pending manual edits (if any) as a "manual" version. */
     async commitManual(note = '') {
         // The draft of an unfinished refinement holds AI edits, not manual ones.

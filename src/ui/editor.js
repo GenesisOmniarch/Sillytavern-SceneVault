@@ -206,7 +206,13 @@ export class EditorView {
             // changed the text: what it started from. An interrupted run that
             // changed nothing compares with the version before, as usual.
             const run = this.activeRun ?? (this.session.isDirty() ? this.session.pendingRun : null);
-            if (this.isViewingDraft && run && this.session.getVersion(run.baseVersionId)) return run.baseVersionId;
+            if (this.isViewingDraft && run && this.session.getVersion(run.baseVersionId)) {
+                // Continuing a committed version: compared with the version before
+                // it, so the edits it already has stay highlighted with the new ones.
+                const continued = run.continuesVersionId ? this.session.getVersion(run.continuesVersionId) : null;
+                if (continued?.parentId && this.session.getVersion(continued.parentId)) return continued.parentId;
+                return run.baseVersionId;
+            }
             if (this.isViewingDraft) return this.session.previousVersionId();
             const i = this.session.getVersionIndex(this.state.viewRef);
             return versions[Math.max(0, i - 1)].id;
@@ -1305,7 +1311,7 @@ export class EditorView {
     /**
      * Continues an unfinished refinement that was committed ("ここまでで確定"):
      * the same request as before, with every edit so far sent back, so the AI
-     * outputs only the rest. The result becomes the next version.
+     * outputs only the rest. The result completes that version (no new version).
      */
     async continueVersion(v) {
         if (!this.canContinueVersion(v)) return;
@@ -1893,37 +1899,63 @@ export class EditorView {
         const st = this.state;
         const head = this.session.headTexts;
         const texts = { ...this.session.draft };
+        // Continuing a committed version: the result completes that version.
+        const continued = run.continuesVersionId && run.continuesVersionId === this.scene.headVersionId ? this.session.getVersion(run.continuesVersionId) : null;
         const all = [...(run.changes ?? []), ...(run.batchChanges ?? [])];
-        const changes = all.filter((c) => !c.carried);
-        const warnings = [...(run.warnings ?? []), ...(run.batchWarnings ?? [])];
+        const added = all.filter((c) => !c.carried);
+        const changes = continued ? [...(continued.changes ?? []), ...added] : added;
+        const stopNote = '推敲が途中で止まった時点';
+        const warnings = [...(continued ? (continued.warnings ?? []).filter((w) => !String(w).startsWith(stopNote)) : []), ...(run.warnings ?? []), ...(run.batchWarnings ?? [])];
         let resume = null;
         if (!complete) {
             const done = run.batches.slice(0, run.batchIndex).flat();
-            const left = run.targetIds.filter((id) => !done.includes(id) && !all.some((c) => c.messageId === id));
-            warnings.unshift(`推敲が途中で止まった時点（${changes.length}件の修正）までを確定しました。${left.length ? `メッセージ ${left.map((id) => `#${this.session.ids.indexOf(id) + 1}`).join(', ')} には修正が届いていません。` : ''}「続きから推敲」で残りを推敲できます。`);
+            const left = run.targetIds.filter((id) => !done.includes(id) && !changes.some((c) => c.messageId === id) && !all.some((c) => c.messageId === id));
+            warnings.unshift(`${stopNote}（${changes.length}件の修正）までを確定しました。${left.length ? `メッセージ ${left.map((id) => `#${this.session.ids.indexOf(id) + 1}`).join(', ')} には修正が届いていません。` : ''}「続きから推敲」で残りを推敲できます。`);
             // What "continue" needs: the text before the run and every edit so far.
             resume = {
                 sourceVersionId: run.sourceVersionId ?? run.baseVersionId,
                 batches: run.batches,
                 batchIndex: run.batchIndex,
-                edits: all.map((c) => ({ num: this.session.ids.indexOf(c.messageId) + 1, before: c.before, after: c.after, reason: c.reason ?? '' })),
+                edits: (continued ? changes : all).map((c) => ({ num: this.session.ids.indexOf(c.messageId) + 1, before: c.before, after: c.after, reason: c.reason ?? '' })),
             };
         }
-        const changedIds = this.session.ids.filter((id) => texts[id] !== head[id]);
-        if (!changedIds.length) {
+        const newIds = this.session.ids.filter((id) => texts[id] !== head[id]);
+        if (continued && !newIds.length && complete) {
+            // Nothing more to change: the version is complete as it is.
+            await this.session.updateHeadVersion(texts, { stats: { ...(continued.stats ?? {}), complete: true }, resume: undefined, warnings });
+            st.viewRef = 'draft';
+            st.baseRef = 'prev';
+            st.diffOn = true;
+            this.resultEl.hidden = true;
+            toast('success', `${versionLabel(continued)} の推敲が完了しました（追加の修正はありませんでした）。`);
+            return continued;
+        }
+        if (!newIds.length) {
             await this.session.resetDraft();
             this.showResult({ kind: 'nochange', warnings, raw });
             toast('info', 'AIによる変更はありませんでした。本文はそのままです。');
             return null;
         }
+        // A continued version is compared with the version before it.
+        const before = continued?.parentId && this.session.getVersion(continued.parentId) ? await this.session.getTexts(continued.parentId) : head;
+        const changedIds = continued ? this.session.ids.filter((id) => texts[id] !== before[id]) : newIds;
         const perMessage = [];
         for (const id of changedIds) {
             // Computed once here and reused by the diff view (cached).
-            perMessage.push({ messageId: id, oldText: head[id], newText: texts[id], hunks: this.diffOf(head[id], texts[id]).hunks });
+            perMessage.push({ messageId: id, oldText: before[id], newText: texts[id], hunks: this.diffOf(before[id], texts[id]).hunks });
             await new Promise((r) => setTimeout(r, 0));
         }
         const coverage = reasonCoverage(perMessage, changes);
-        const version = await this.session.addVersion(texts, {
+        const version = continued ? await this.session.updateHeadVersion(texts, {
+            changes,
+            warnings,
+            stats: {
+                changedMessages: changedIds.length, hunks: coverage.total, reasonsMatched: coverage.matched,
+                edits: changes.length, requests: (continued.stats?.requests ?? 0) + (run.requests ?? 0), resumes: (continued.stats?.resumes ?? 0) + (run.resumes ?? 0), complete,
+            },
+            durationMs: (continued.durationMs ?? 0) + (run.durationMs ?? 0),
+            resume: resume ?? undefined,
+        }) : await this.session.addVersion(texts, {
             type: 'ai',
             method: run.method,
             instruction: run.instruction,
@@ -1936,15 +1968,14 @@ export class EditorView {
             },
             durationMs: run.durationMs ?? 0,
             ...(resume ? { resume } : {}),
-            ...(run.continuesVersionId ? { continues: run.continuesVersionId } : {}),
         });
         st.viewRef = 'draft';
         st.baseRef = 'prev';
         st.diffOn = true;
         st.hunkCursor = -1;
-        this.showResult({ kind: 'ok', version, coverage, warnings, changedIds, raw });
+        this.showResult({ kind: 'ok', version, coverage, warnings, changedIds, raw, updated: Boolean(continued) });
         const missing = coverage.total - coverage.matched;
-        toast(complete ? 'success' : 'info', `${versionLabel(version)} を作成しました：${changedIds.length}件のメッセージ・${coverage.total}箇所を変更${complete ? '' : '（途中まで）'}。`);
+        toast(complete ? 'success' : 'info', `${versionLabel(version)} を${continued ? '更新' : '作成'}しました：${changedIds.length}件のメッセージ・${coverage.total}箇所を変更${complete ? '' : '（途中まで）'}。`);
         if (!changes.some((c) => c.reason)) toast('warning', 'AIから変更理由を取得できませんでした。差分は表示されますが、理由は「取得できませんでした」と表示されます。');
         else if (missing > 0) toast('warning', `${missing}箇所の変更について、変更理由を取得できませんでした。`);
         if (warnings.length) toast('warning', warnings.slice(0, 3).join('\n') + (warnings.length > 3 ? `\n…ほか${warnings.length - 3}件` : ''));
@@ -2133,7 +2164,7 @@ export class EditorView {
         if (r.kind === 'ok') {
             const missing = r.coverage.total - r.coverage.matched;
             content = [
-                h('div.sv-result__title.is-ok', null, icon('fa-circle-check'), `${versionLabel(r.version)} を作成`),
+                h('div.sv-result__title.is-ok', null, icon('fa-circle-check'), `${versionLabel(r.version)} を${r.updated ? '更新' : '作成'}`),
                 h('div.sv-result__stats', null,
                     h('span', null, h('b', null, String(r.changedIds.length)), '件のメッセージ'),
                     h('span', null, h('b', null, String(r.coverage.total)), '箇所の変更'),
