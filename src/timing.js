@@ -7,7 +7,7 @@
 export const REQUEST_LOG_MAX = 30;
 
 /** Seconds one request should take, for the suggested amount. */
-export const TARGET_SECONDS = 200;
+export const TARGET_SECONDS = 250;
 
 /**
  * Adds one request to the log, newest first.
