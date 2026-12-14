@@ -50,3 +50,13 @@ export function longestAttemptSeconds(total, retry) {
     const list = (retry?.history ?? []).map((h) => h.seconds).filter((x) => typeof x === 'number');
     return list.length ? Math.max(...list) : Math.round(total);
 }
+
+/**
+ * How many characters one request handles in about `target` seconds, at the
+ * speed of a successful request (chars in seconds); null when it is too
+ * short to go by. Rounded down to 500.
+ */
+export function capacityChars(entry, target = TARGET_SECONDS) {
+    if (!entry || !entry.ok || !(entry.chars > 0) || !(entry.seconds >= 10)) return null;
+    return Math.max(500, Math.floor((entry.chars * target) / entry.seconds / 500) * 500);
+}

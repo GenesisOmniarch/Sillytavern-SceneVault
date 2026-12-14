@@ -147,3 +147,11 @@ test('request timing: only the attempt that succeeded counts', async () => {
     assert.equal(longestAttemptSeconds(900, { history: [{ seconds: 300 }, { seconds: 250 }] }), 300);
     assert.equal(longestAttemptSeconds(310.4, null), 310);
 });
+
+test('request timing: characters per request at the speed of a successful one', async () => {
+    const { capacityChars } = await import('../src/timing.js');
+    assert.equal(capacityChars({ ok: true, chars: 8000, seconds: 120 }), 16500);
+    assert.equal(capacityChars({ ok: true, chars: 20000, seconds: 400 }), 12500);
+    assert.equal(capacityChars({ ok: true, chars: 8000, seconds: 5 }), null);
+    assert.equal(capacityChars({ ok: false, chars: 8000, seconds: 300 }), null);
+});
