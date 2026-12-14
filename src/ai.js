@@ -252,7 +252,7 @@ const STALLED = Symbol('stalled');
 export function toolDeliveryEmptyReason(status) {
     if (!status || typeof status !== 'object' || status.delivered) return null;
     if (status.seen) {
-        return 'AIの応答（Tool Delivery 拡張の write_reply）が途中で途切れたため、本文を取り出せませんでした。';
+        return 'AIの応答（Tool Delivery 拡張の write_reply）が途中で途切れたため、本文を取り出せませんでした。Tool Delivery 拡張の「途中で切れた返答を救済する」をオンにすると、途切れる前までの部分を受け取れます。';
     }
     if (status.forced) {
         const retry = toolDeliveryRetryNote(status.retry);
@@ -328,7 +328,7 @@ async function readStream(result, signal, onProgress, stallMs = 0, marked = fals
         if (why) throw new EmptyResponseError(why, '');
         const facts = `データ受信 ${chunks}回、推論 ${reasoning.length.toLocaleString()}文字、本文 0文字`;
         const skipped = marked ? toolDeliverySkipNote() : '';
-        throw new EmptyResponseError(`AIの応答が空でした（ストリーミング：${facts}）。${skipped || 'ストリーミングでは SillyTavern から終了理由（finish reason）が渡されないため、理由は表示できません。'}`, '');
+        throw new EmptyResponseError(`AIの応答が空でした（ストリーミング：${facts}）。${skipped || 'ストリーミングでは SillyTavern から終了理由（finish reason）が渡されないため、理由は表示できません。ストリーミングをオフにすると、接続先が終了理由を返していればそれを表示します。'}`, '');
     }
     return text;
 }
@@ -407,7 +407,7 @@ const HTTP_HINTS = {
     403: 'アクセスが拒否されました',
     404: '接続先が見つかりません（URL・モデル名を確認してください）',
     408: 'タイムアウトしました',
-    413: 'リクエストが大きすぎます',
+    413: 'リクエストが大きすぎます（部分修正で対象を絞ってください）',
     429: '利用制限に達しました（しばらく待ってから再実行してください）',
     500: '接続先でエラーが発生しました',
     502: 'SillyTavern のサーバーが接続先から正常な応答を得られませんでした',
@@ -804,7 +804,7 @@ export function applyResult({ scene, baseTexts, promptTexts = null, targetIds, p
     scene.messages.forEach((msg, i) => {
         if (!target.has(msg.id) || seen.has(msg.id)) return;
         if (parsed.truncated.includes(i + 1)) {
-            warnings.push(`メッセージ #${i + 1} の出力が途中で途切れたため、元の文章を維持しました。`);
+            warnings.push(`メッセージ #${i + 1} の出力が途中で途切れたため、元の文章を維持しました。応答トークン上限を増やしてください。`);
         } else {
             warnings.push(`メッセージ #${i + 1} の推敲結果が出力されなかったため、元の文章を維持しました。`);
         }
