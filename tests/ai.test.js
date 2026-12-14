@@ -123,20 +123,6 @@ test('preset reasoning effort: SillyTavern values → endpoint values; only Cust
     assert.deepEqual(await reasoningPayload('', { source: 'custom' }), {});
 });
 
-test('request timing: log and suggested amount per request', async () => {
-    const { addRequestLog, suggestBatchChars } = await import('../src/timing.js');
-    let log = [];
-    for (let i = 0; i < 35; i++) log = addRequestLog(log, { at: i, chars: 1, seconds: 1, ok: true });
-    assert.equal(log.length, 30);
-    assert.equal(log[0].at, 34);
-    // 20,000 characters failed after 600 s: about 250 s per request at 8,000.
-    assert.equal(suggestBatchChars({ chars: 20000, seconds: 600, ok: false }), 8000);
-    // Fast enough, too short to tell, or nothing to split: no suggestion.
-    assert.equal(suggestBatchChars({ chars: 20000, seconds: 240, ok: true }), null);
-    assert.equal(suggestBatchChars({ chars: 20000, seconds: 10, ok: false }), null);
-    assert.equal(suggestBatchChars({ chars: 400, seconds: 600, ok: false }), null);
-    assert.equal(suggestBatchChars({ chars: 3000, seconds: 3000, ok: false }), 500);
-});
 
 test('request timing: only the attempt that succeeded counts', async () => {
     const { successSeconds, longestAttemptSeconds } = await import('../src/timing.js');
@@ -148,10 +134,3 @@ test('request timing: only the attempt that succeeded counts', async () => {
     assert.equal(longestAttemptSeconds(310.4, null), 310);
 });
 
-test('request timing: characters per request at the speed of a successful one', async () => {
-    const { capacityChars } = await import('../src/timing.js');
-    assert.equal(capacityChars({ ok: true, chars: 8000, seconds: 120 }), 16500);
-    assert.equal(capacityChars({ ok: true, chars: 20000, seconds: 400 }), 12500);
-    assert.equal(capacityChars({ ok: true, chars: 8000, seconds: 5 }), null);
-    assert.equal(capacityChars({ ok: false, chars: 8000, seconds: 300 }), null);
-});

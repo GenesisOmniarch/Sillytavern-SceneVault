@@ -11,7 +11,7 @@ import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.
 import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData, describeRoute, listProfiles, CONNECTION_CURRENT, PRESET_CURRENT } from '../connection.js';
 import { formatDate, formatRelative, truncate, debounce } from '../util.js';
 import { promptTexts as regexPromptTexts } from '../regex.js';
-import { suggestBatchChars, successSeconds, longestAttemptSeconds, capacityChars, TARGET_SECONDS } from '../timing.js';
+import { successSeconds, longestAttemptSeconds } from '../timing.js';
 
 /** Waits before retrying a failed connection (ms). */
 const RETRY_DELAYS = [3000, 10000];
@@ -834,7 +834,7 @@ export class EditorView {
         );
     }
 
-    /** Characters to refine, how they will be split, and the last failed request. */
+    /** Characters to refine, how they will be split, and the last failed request (measured facts only). */
     renderSizeInfo() {
         const ids = this.targetIds();
         const texts = this.session.draft;
@@ -842,49 +842,10 @@ export class EditorView {
         const budget = this.batchBudget();
         const parts = budget > 0 ? splitBatches(ids, texts, budget).length : 1;
         const line = h('p.sv-muted.sv-small', null, `推敲範囲: ${chars.toLocaleString()}文字 · ${budget > 0 ? `「一度に推敲する量」${budget.toLocaleString()}文字 → ${parts}回に分けて送ります` : '分割なし（「一度に推敲する量」0）'}`);
-        const setBtn = (v) => (v === budget ? h('span.sv-muted', null, '（設定済み）') : button('この値を設定', { size: 'sm', onClick: () => this.applyBatchChars(v) }));
-        // The speed of the most recent successful request (this scene's versions, then any scene).
-        const success = this.latestSuccess();
-        const cap = capacityChars(success);
-        if (cap) {
-            const est = Math.round((chars * success.seconds) / success.chars);
-            return h('div', null, line, h('p.sv-small', null,
-                `目安: 前回成功した依頼は ${success.chars.toLocaleString()}文字を${success.seconds}秒。この速さなら1回を約${TARGET_SECONDS}秒にする「一度に推敲する量」は ${cap.toLocaleString()}文字です`,
-                chars > 0 ? `（今の推敲範囲 ${chars.toLocaleString()}文字を1回で送ると約${est}秒${chars <= cap ? '、分割は不要' : ''}）。` : '。',
-                ' ', setBtn(cap)));
-        }
-        const m = !this.lastMeasure?.ok ? this.lastMeasure ?? this.scene.lastFailedRequest ?? null : this.scene.lastFailedRequest ?? null;
-        const v = m && !m.ok ? suggestBatchChars(m) : null;
-        if (v) {
-            return h('div', null, line, h('p.sv-small', null,
-                `目安: 前回の依頼は ${m.chars.toLocaleString()}文字を送り、${m.seconds}秒後に失敗しました（成功した依頼の記録はまだありません）。1回を約${TARGET_SECONDS}秒にする「一度に推敲する量」は ${v.toLocaleString()}文字以下です。 `,
-                setBtn(v)));
-        }
-        // Versions made before the request record: their size and total time
-        // (failures and waiting included, so the speed comes out slower: a safe-side value).
-        const older = [...(this.scene.versions ?? [])].reverse().find((x) => x.type === 'ai' && x.durationMs > 0 && x.stats?.complete !== false);
-        if (!older) return h('div', null, line, h('p.sv-muted.sv-small', null, '目安: このシーンには推敲の記録がまだないため計算できません。1回推敲が成功すると、その速さから「一度に推敲する量」の目安を表示します。'));
-        const hint = h('p.sv-small', null, '目安を計算しています…');
-        (async () => {
-            try {
-                const source = older.resume?.sourceVersionId ?? older.parentId;
-                const before = source ? await this.session.getTexts(source) : null;
-                const ids = (older.target?.messageIds ?? this.session.ids).filter((id) => this.session.ids.includes(id));
-                const size = before ? ids.reduce((n, id) => n + String(before[id] ?? '').length, 0) : 0;
-                const seconds = Math.round(older.durationMs / 1000);
-                const capOld = capacityChars({ ok: true, chars: size, seconds });
-                if (!capOld) {
-                    hint.textContent = '目安: 記録から計算できませんでした。1回推敲が成功すると表示します。';
-                    return;
-                }
-                hint.replaceChildren(
-                    `目安（安全側）: ${versionLabel(older)} は推敲範囲 ${size.toLocaleString()}文字に合計${seconds}秒かかりました（失敗・送り直し・待ち時間を含む合計なので、実際の速さはこれより速いです）。この合計から計算すると、1回を約${TARGET_SECONDS}秒以内にする「一度に推敲する量」は ${capOld.toLocaleString()}文字です。次に成功した推敲からは正確な目安を表示します。 `,
-                    setBtn(capOld));
-            } catch {
-                hint.textContent = '目安: 記録を読み込めませんでした。';
-            }
-        })();
-        return h('div', null, line, hint);
+        // Measured facts only: the last failed request of this scene.
+        const m = (this.lastMeasure && !this.lastMeasure.ok ? this.lastMeasure : null) ?? this.scene.lastFailedRequest ?? null;
+        if (!m) return line;
+        return h('div', null, line, h('p.sv-small', null, `前回失敗した依頼: 推敲範囲 ${m.chars.toLocaleString()}文字を送り、送信から約${m.seconds}秒後に失敗（${formatDate(m.at)}）。`));
     }
 
     updateRefineControls() {
@@ -1796,7 +1757,7 @@ export class EditorView {
                                 onProgress: sync,
                                 stallMs: this.stallMs(),
                             });
-                            this.logRequest(run, true);
+                            this.logRequest(run, true, null, { out: String(raw ?? '').length, reasoning: stats.reasoning ?? 0 });
                             break;
                         } catch (err) {
                             if (!(err instanceof GenerationCancelled)) this.logRequest(run, false, err);
@@ -1943,8 +1904,6 @@ export class EditorView {
         const m = this.lastMeasure;
         if (!cancelled && m && !m.ok) {
             message += `\n\nこの依頼では推敲範囲 ${m.chars.toLocaleString()}文字を送り、送信から約${m.seconds}秒後に失敗しました。`;
-            const v = suggestBatchChars(m);
-            if (v) message += `1回を約${TARGET_SECONDS}秒に収める目安は「一度に推敲する量」${v.toLocaleString()}文字です（修正対象の欄の「この値を設定」で設定できます）。`;
         } else if (!cancelled && seconds >= 1) message += `\n\n（送信から約${Math.round(seconds)}秒後）`;
         const progress = run.received.length > 0 || run.batchIndex > 0;
         const fatal = /検証エラー|履歴が変更/.test(err.message);
@@ -2131,7 +2090,7 @@ export class EditorView {
      * Delivery's earlier attempts and waits left out). A failed request is
      * kept only for the size hint, with its longest single attempt.
      */
-    logRequest(run, ok, err = null) {
+    logRequest(run, ok, err = null, sizes = null) {
         const m = this.requestMeasure;
         if (!m) return;
         this.requestMeasure = null;
@@ -2141,14 +2100,14 @@ export class EditorView {
         const entry = { at: Date.now(), chars: m.chars, seconds: ok ? successSeconds(total, retry) : longestAttemptSeconds(total, retry), ok };
         if (m.batch) entry.batch = m.batch;
         if (m.cont) entry.cont = true;
+        // What the AI wrote: the answer and its reasoning (characters).
+        if (sizes) {
+            entry.out = sizes.out ?? 0;
+            entry.reasoning = sizes.reasoning ?? 0;
+        }
         if (!ok && err) entry.error = truncate(String(err.message ?? err).split('\n')[0], 100);
         if (ok) (run.requestLog ??= []).push(entry);
         this.lastMeasure = entry;
-        // The speed of the last successful request, for the size hint in every scene.
-        if (ok && capacityChars(entry)) {
-            this.settings.lastSuccessRequest = entry;
-            this.app.deps.saveSettings();
-        }
     }
 
     /**
@@ -2158,14 +2117,11 @@ export class EditorView {
      */
     renderRequestLog(v) {
         const log = Array.isArray(v.requestLog) ? v.requestLog : null;
-        const row = (e, i) => {
-            const v2 = capacityChars(e);
-            return h('li', null,
-                `${e.batch ? `分割 ${e.batch}` : `${i + 1}回目`}${e.cont ? '（自動の続き）' : ''} · ${formatDate(e.at)} · ${e.chars.toLocaleString()}文字 · ${e.seconds}秒`,
-                v2 ? h('div.sv-reasons__text', null,
-                    `この速さなら約${TARGET_SECONDS}秒で ${v2.toLocaleString()}文字 → 目安「一度に推敲する量」${v2.toLocaleString()} `,
-                    button(this.batchBudget() === v2 ? '設定済み' : 'この値を設定', { size: 'sm', disabled: this.batchBudget() === v2, onClick: () => this.applyBatchChars(v2) })) : null);
-        };
+        const row = (e, i) => h('li', null,
+            `${e.batch ? `分割 ${e.batch}` : `${i + 1}回目`}${e.cont ? '（自動の続き）' : ''} · ${formatDate(e.at)} · 入力 ${e.chars.toLocaleString()}文字`
+            + (e.out != null ? ` · 出力 ${e.out.toLocaleString()}文字` : '')
+            + (e.reasoning != null ? ` · 推論 ${e.reasoning.toLocaleString()}文字` : '')
+            + ` · ${e.seconds}秒`);
         if (log?.length) {
             return h('details.sv-ver__details', v.open ? { open: true } : null,
                 h('summary', null, `成功した依頼の記録（${log.length}回・${successTotal(log)}秒）`),
@@ -2191,31 +2147,6 @@ export class EditorView {
             }
         });
         return el;
-    }
-
-    /** The most recent successful request: this scene's versions, then the last one anywhere. */
-    latestSuccess() {
-        let best = null;
-        for (const v of this.scene.versions ?? []) {
-            for (const e of Array.isArray(v.requestLog) ? v.requestLog : []) {
-                if (capacityChars(e) && (!best || e.at > best.at)) best = e;
-            }
-        }
-        if (this.lastMeasure?.ok && capacityChars(this.lastMeasure) && (!best || this.lastMeasure.at > best.at)) best = this.lastMeasure;
-        const global = this.settings.lastSuccessRequest;
-        if (capacityChars(global) && (!best || global.at > best.at)) best = global;
-        return best;
-    }
-
-    /** Sets "一度に推敲する量" from a suggestion. */
-    applyBatchChars(value) {
-        this.settings.batchChars = value;
-        this.app.deps.saveSettings();
-        const input = document.getElementById('sv_batch_chars');
-        if (input) input.value = String(value);
-        toast('success', `「一度に推敲する量」を ${value.toLocaleString()}文字にしました。次の推敲から分割して送ります。`);
-        this.updateRefineControls();
-        this.renderSide?.();
     }
 
     /** Characters of target text per request (0 = no splitting). */
