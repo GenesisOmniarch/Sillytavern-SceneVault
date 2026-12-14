@@ -69,7 +69,7 @@ SillyTavern の会話履歴からお気に入りのシーンを切り出して�
 - 「続きから再開」（自動の続き要求も含む）で Tool Delivery を通すときは、受信済みの修正を「AIの返答」としてではなく、最後のユーザーメッセージの中に入れて送ります。AIの返答として普通の文章で見せると、モデルがそれをまねて write_reply を呼ばずに文章で答え続け、確認・やり直しが何回やっても通らなくなるためです。
 - モデルが関数を使わずに通常のテキストで返した場合も、そのまま推敲の結果として読み取ります。
 - 推敲の結果がチャットに書き込まれることはありません。
-- 接続プロファイルやプリセットの「Prompt Post-Processing」が Strict・Merge などの場合、Tool Delivery 0.5.3 以前は推敲のリクエストに write_reply を付けずに送っていました（デバッグログに `sent without write_reply (function calling is off or not supported for this connection)` と出ます）。0.5.4 で直っています。応答が空で終わったときは、Tool Delivery（0.5.4 以降）が write_reply を付けなかった理由がエラーメッセージに表示されます。
+- 接続プロファイルで推敲するとき、Tool Delivery 0.5.3 以前は write_reply を付けずに送っていました（デバッグログに `sent without write_reply (function calling is off or not supported for this connection)`）。プロファイルが「Prompt Post-Processing: None」を `none` という値で保存し、SillyTavern の判定がそれを None と認めないためです。Tool Delivery 0.5.4 で直っています。応答が空で終わったときは、Tool Delivery（0.5.4 以降）が write_reply を付けなかった理由がエラーメッセージに表示されます。
 - 使われるかどうかは「送信内容を確認」と、失敗時の診断情報（`tool delivery: on/off`）で確認できます。結果は Tool Delivery のデバッグログに `request from SceneVault` として記録されます。
 
 ## 安全性とデータ保護
