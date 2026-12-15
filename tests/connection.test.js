@@ -49,17 +49,18 @@ test('markers are filled from the character, card overrides apply', () => {
 
 test('the task takes the chat history slot; taskLast puts it last', () => {
     const scene = { title: 't', messages: [{ id: 'm1', role: 'user', name: 'a' }] };
-    const { taskText } = buildPrompt({ scene, texts: { m1: 'x' }, targetIds: ['m1'], method: 'auto', instruction: '' });
+    const { taskText, history } = buildPrompt({ scene, texts: { m1: 'x' }, targetIds: ['m1'], method: 'auto', instruction: '' });
     const p = presetPromptMessages(preset);
-    const std = assembleMessages({ preset: p, taskText });
-    assert.deepEqual(std.map((m) => m.role), ['system', 'system', 'user', 'system', 'assistant']);
+    const std = assembleMessages({ preset: p, history, taskText });
+    assert.deepEqual(std.map((m) => m.role), ['system', 'assistant', 'system', 'user', 'system', 'assistant']);
     const hist = assembleMessages({ preset: p, history: [{ role: 'user', content: 'U' }, { role: 'assistant', content: 'A' }], taskText });
     assert.deepEqual(hist.map((m) => m.content.slice(0, 4)), ['MAIN', 'U', 'A', 'IN C', taskText.slice(0, 4), 'POST', 'ASSI']);
-    assert.match(std[2].content, /<edit>/);
-    assert.match(std[2].content, /<msg id="1"/);
-    const last = assembleMessages({ preset: p, taskText, layout: LAYOUT_TASK_LAST });
+    assert.match(std[3].content, /<edit>/);
+    assert.match(std[1].content, /<msg id="1"/);
+    assert.doesNotMatch(std[3].content, /<msg id="1"/);
+    const last = assembleMessages({ preset: p, history, taskText, layout: LAYOUT_TASK_LAST });
     assert.equal(last.at(-1).role, 'user');
-    assert.equal(last.length, 5);
+    assert.equal(last.length, 6);
     assert.equal(assembleMessages({ taskText: 'T' }).length, 1);
     assert.equal(presetPromptMessages(null).before.length, 0);
 });
@@ -76,5 +77,39 @@ test('history format: scene as chat turns with headings, task without scene body
     assert.equal(r.history[1].content, '[#2 Alice]\nhi');
     assert.doesNotMatch(r.taskText, /<scene>/);
     assert.match(r.taskText, /メッセージ番号 2 のみ/);
-    assert.equal(buildPrompt({ scene, texts: {}, targetIds: ['a'], method: 'auto', instruction: '' }).history.length, 0);
+    assert.deepEqual(buildPrompt({ scene, texts: {}, targetIds: ['a'], method: 'auto', instruction: '' }).history.map(m => m.role), ['assistant', 'user']);
+});
+
+test('selected user text is assistant in both formats; its source speaker and non-target context are preserved', () => {
+    const scene = { title: '対象本文の自動引用', messages: [
+        { id: 'a', role: 'user', name: 'A' },
+        { id: 'b', role: 'user', name: 'B' },
+        { id: 'c', role: 'system', name: '語り' },
+    ] };
+    const texts = { a: '前文のみ', b: '対象本文の自動引用', c: '後文のみ' };
+    const original = structuredClone({scene,texts});
+    for (const format of ['history','single']) {
+        const p = buildPrompt({ scene, texts, targetIds: ['b'], method: 'instruction', instruction: '文末を整える', format });
+        const wire = assembleMessages({ history: p.history, taskText: p.taskText });
+        assert.equal(wire.find(m => m.content.includes(texts.b)).role, 'assistant');
+        assert.equal(wire.filter(m => m.content.includes(texts.b)).length, 1);
+        assert.deepEqual(wire.map(m => m.role), format === 'history' ? ['user','assistant','system','user'] : ['user','assistant','user','user']);
+        assert.match(wire.at(-1).content, /文末を整える/);
+        assert.match(wire[1].content, format === 'history' ? /元の役割: user/ : /speaker="B" role="user"/);
+        assert.deepEqual({scene,texts},original);
+    }
+});
+
+test('long user messages split by source coordinates: only the selected slice is assistant', () => {
+    const scene = { title: '対象の中央節', messages: [{ id: 'm', role: 'user', name: '観察者' }] };
+    const texts = { m: '直前の文。対象の中央節。直後の文。' };
+    const part = { id: 'm', index: 1, count: 3, sent: [5, 12], text: texts.m.slice(5, 12) };
+    for (const format of ['history','single']) {
+        const p = buildPrompt({ scene, texts, targetIds: ['m'], method: 'auto', instruction: '', format, part });
+        assert.deepEqual(p.history.map(x => x.role), ['user','assistant','user']);
+        assert.ok(p.history[0].content.includes(texts.m.slice(0, 5)));
+        assert.ok(p.history[2].content.includes(texts.m.slice(12)));
+        assert.equal(p.history[1].content.split('<part>')[1].split('</part>')[0], '\n' + part.text + '\n');
+        assert.ok(!p.taskText.includes(part.text));
+    }
 });

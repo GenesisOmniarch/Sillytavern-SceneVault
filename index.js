@@ -15,7 +15,7 @@ import { h, icon, toast, openDialog, tagInput, applyThemeClass } from './src/ui/
 import { formatDate, parseTags, truncate } from './src/util.js';
 import { listProfiles, listPresetNames, PRESET_CURRENT, PRESET_NONE, CONNECTION_CURRENT } from './src/connection.js';
 
-const VERSION = '1.9.23';
+const VERSION = '1.9.24';
 
 const DEFAULT_SETTINGS = Object.freeze({
     storage: 'server',
@@ -363,8 +363,8 @@ function addSettingsPanel() {
 
     const formatSel = h('select.text_pole',
         null,
-        h('option', { value: 'history' }, 'チャット履歴として送る（通常チャットと同じ）'),
-        h('option', { value: 'single' }, '1つのメッセージにまとめて送る'));
+        h('option', { value: 'history' }, 'チャット履歴形式（対象本文はアシスタント）'),
+        h('option', { value: 'single' }, 'まとめて送る（対象と文脈を分ける）'));
     formatSel.value = s.sceneFormat || 'history';
     formatSel.addEventListener('change', () => {
         s.sceneFormat = formatSel.value;
@@ -451,7 +451,7 @@ function addSettingsPanel() {
                 h('hr.sysHR'),
                 field('推敲に使う接続', profileSel, '接続プロファイル（Connection Manager）を選ぶと、そのAPI・モデル・プリセットで推敲します。'),
                 field('推敲に使うプリセット', presetSel, '通常のチャットと同じく、プリセットの有効なプロンプトを順番どおりに送ります。キャラクター説明・性格・シナリオ・ペルソナの欄はシーンのキャラクターの内容で埋まります。「現在のプリセット」はプロファイル選択時、そのプロファイルのプリセットになります。'),
-                field('シーンの送り方', formatSel, '「チャット履歴として送る」: シーンのユーザー発言をユーザー、キャラクターの発言をアシスタントのメッセージとして、通常のチャット履歴と同じ形で送り、その後に推敲の依頼を送ります。各メッセージの先頭には番号の見出し（[#1 名前] など）が付きます。'),
+                field('シーンの送り方', formatSel, '推敲対象の本文はアシスタント、推敲指示はユーザーとして送ります。「チャット履歴形式」では文脈の元の役割を維持し、「まとめて送る」では対象と文脈を分けます。保存したシーンの役割は変更しません。'),
                 field('プロンプトの並び', layoutSel, '「通常チャットと同じ」: シーンの後に推敲依頼（ユーザーメッセージ）を入れ、その後ろに履歴後のプロンプトが続きます。「必ず最後」: 推敲依頼を最後のユーザーメッセージにします。編集画面の「送信内容を確認」で実際の内容を確認できます。'),
                 field('ストリーミング', streamSel, '推敲ではシーン全体を書き直すため応答が長く、ストリーミングなしでは途中の中継サーバー（Cloudflare など）が約100秒でタイムアウトすることがあります（エラー 524）。接続先がストリーミングに対応していない場合だけオフにしてください。'),
                 h('label.checkbox_label', null, contBox, h('span', null, '応答が途切れたら自動で続きを要求する')),

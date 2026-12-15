@@ -15,8 +15,9 @@ const base = { m1: 'こんにちは。', m2: '花子は笑った。とても嬉�
 
 test('prompt marks targets and includes instruction', () => {
     const p = buildPrompt({ scene, texts: base, targetIds: ['m2'], method: 'instruction', instruction: 'もっと詩的に' });
-    assert.match(p.prompt, /<msg id="2" speaker="花子" role="character" target="yes">/);
-    assert.match(p.prompt, /<msg id="1" speaker="太郎" role="user" target="no">/);
+    assert.match(p.history.find(m => m.role === 'assistant').content, /<msg id="2" speaker="花子" role="character" target="yes">/);
+    assert.match(p.history.find(m => m.role === 'user').content, /<msg id="1" speaker="太郎" role="user" target="no">/);
+    assert.doesNotMatch(p.taskText, /花子は笑った/);
     assert.match(p.prompt, /もっと詩的に/);
     assert.match(p.prompt, /メッセージ番号 2 のみ/);
     assert.match(p.systemPrompt, /<edit>/);
@@ -191,9 +192,10 @@ test('the prompt for a piece names the piece and quotes it', async () => {
     const { buildPrompt } = await import('../src/ai.js');
     const scene = { title: 'T', messages: [{ id: 'a', name: 'A', role: 'user' }, { id: 'b', name: 'B', role: 'assistant' }] };
     const texts = { a: 'こんにちは。', b: '一行目。\n二行目。\n三行目。' };
-    const { prompt } = buildPrompt({ scene, texts, targetIds: ['b'], method: 'auto', instruction: '', part: { id: 'b', index: 1, count: 3, text: '二行目。\n' } });
+    const { prompt, history } = buildPrompt({ scene, texts, targetIds: ['b'], method: 'auto', instruction: '', part: { id: 'b', index: 1, count: 3, sent: [5, 10], text: '二行目。\n' } });
     assert.match(prompt, /メッセージ #2 は長いため3回に分けて推敲します。今回は 2\/3 番目/);
-    assert.match(prompt, /<part>\n二行目。\n\n<\/part>/);
+    assert.match(history.find(m => m.role === 'assistant').content, /<part>\n二行目。\n\n<\/part>/);
+    assert.doesNotMatch(prompt, /二行目。/);
     assert.match(prompt, /#2 の <part> の範囲の修正箇所だけ/);
 });
 

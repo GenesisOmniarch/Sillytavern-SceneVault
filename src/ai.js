@@ -53,11 +53,10 @@ export function historyHeading(index, m) {
 /**
  * Builds the refinement request.
  *
- * format "history" (default): the scene is sent as chat history — user
- * messages as user turns, character messages as assistant turns, exactly like
- * a normal chat — and the task (instructions + output format) follows as a
- * user message. format "single": the whole scene is embedded in one user
- * message.
+ * Target excerpts are assistant messages. Non-target context keeps its
+ * history role (history format) or is grouped into consecutive user blocks
+ * (compact format). The separate editing task stays a user message. Original
+ * roles and message numbers are kept as source metadata.
  * @param {object} p
  * @param {any} p.scene
  * @param {Record<string,string>} p.texts     texts to send (the base of the refinement)
@@ -78,10 +77,12 @@ export function buildPrompt({ scene, texts, targetIds, method, instruction, sett
     const systemPrompt = `${(settings.systemPrompt || DEFAULT_SYSTEM_PROMPT).trim()}\n\n${FORMAT_RULES}`;
 
     const lines = [];
-    lines.push(`# シーン「${scene.title}」`);
+    lines.push('# シーン');
     if (asHistory) {
         lines.push(`ここまでのチャット履歴のうち、見出し [#1]〜[#${total}] の付いた全${total}件のメッセージが推敲するシーンです（見出しはメッセージ番号と話者を示すもので、本文には含まれません）。`);
     }
+    if (!asHistory) lines.push('前にある <scene> の <msg id> は、送信メッセージが分かれていても同じシーン内の番号です。');
+    lines.push('送信上の assistant ロールは推敲用の形式です。見出しや属性に示した元の話者・役割は変えないでください。');
     if (speakers.length) lines.push(`登場する話者: ${speakers.join('、')}`);
     lines.push('');
     lines.push('# 推敲方針');
@@ -98,10 +99,7 @@ export function buildPrompt({ scene, texts, targetIds, method, instruction, sett
     const nums = scene.messages.map((m, i) => (target.has(m.id) ? i + 1 : null)).filter(Boolean);
     const partNum = part ? scene.messages.findIndex((m) => m.id === part.id) + 1 : 0;
     if (part) {
-        lines.push(`メッセージ #${partNum} は長いため${part.count}回に分けて推敲します。今回は ${part.index + 1}/${part.count} 番目の部分として、次の <part> の範囲だけを推敲してください。`);
-        lines.push('<part>');
-        lines.push(mapBody(part.text));
-        lines.push('</part>');
+        lines.push(`メッセージ #${partNum} は長いため${part.count}回に分けて推敲します。今回は ${part.index + 1}/${part.count} 番目の部分として、先に渡した #${partNum} の <part> 内だけを推敲してください。`);
         lines.push(`この範囲の外（メッセージ #${partNum} の他の部分、ほかのメッセージ）は前後の文脈として参照するだけで、変更も出力もしないでください。`);
     } else if (isAll) {
         lines.push(`シーン全体（全${total}件のメッセージ）を推敲してください。`);
@@ -110,23 +108,62 @@ export function buildPrompt({ scene, texts, targetIds, method, instruction, sett
         lines.push('それ以外のメッセージは前後の文脈として参照するだけで、変更も出力もしないでください。');
     }
 
+    const rows = [];
+    scene.messages.forEach((m, i) => {
+        const text = texts[m.id] ?? '';
+        const add = (content, selected, excerpt = false) => rows.push({ m, i, content, selected, excerpt });
+        if (!part || m.id !== part.id) {
+            add(text, !part && target.has(m.id));
+            return;
+        }
+        // sent uses the post-regex UTF-16 coordinates used for edit matching.
+        // Only a known range may separate nearby context from a repeated quote.
+        const [start, end] = part.sent ?? [];
+        if (Number.isSafeInteger(start) && Number.isSafeInteger(end)
+            && start >= 0 && end >= start && end <= text.length && text.slice(start, end) === part.text) {
+            if (start > 0) add(text.slice(0, start), false);
+            add(part.text, true, true);
+            if (end < text.length) add(text.slice(end), false);
+        } else {
+            add(part.text, true, true);
+        }
+    });
+
     const history = [];
     if (asHistory) {
-        scene.messages.forEach((m, i) => {
-            history.push({ role: historyRole(m), content: `${historyHeading(i, m)}\n${mapBody(texts[m.id] ?? '')}` });
-        });
+        for (const { m, i, content, selected, excerpt } of rows) {
+            const originalRole = historyRole(m);
+            let heading = historyHeading(i, m);
+            if (selected && originalRole !== 'assistant') {
+                heading = heading.slice(0, -1) + ` / 元の役割: ${originalRole}]`;
+            }
+            const body = mapBody(content);
+            history.push({
+                role: selected ? 'assistant' : originalRole,
+                content: `${heading}\n${excerpt ? `<part>\n${body}\n</part>` : body}`,
+            });
+        }
     } else {
-        lines.push('');
-        lines.push('# シーン本文');
-        lines.push('<scene>');
-        scene.messages.forEach((m, i) => {
+        // Group consecutive rows of the same outgoing role, retaining the
+        // original order, XML IDs and speaker roles within each group.
+        let group = [];
+        let groupRole;
+        const flush = () => {
+            if (group.length) history.push({ role: groupRole, content: `<scene>\n${group.join('\n')}\n</scene>` });
+            group = [];
+        };
+        for (const { m, i, content, selected, excerpt } of rows) {
+            const outgoing = selected ? 'assistant' : 'user';
+            if (groupRole !== outgoing) {
+                flush();
+                groupRole = outgoing;
+            }
             const role = m.role === 'user' ? 'user' : m.role === 'system' ? 'narrator' : 'character';
-            const name = (m.name || role).replace(/"/g, '\'');
-            lines.push(`<msg id="${i + 1}" speaker="${name}" role="${role}" target="${target.has(m.id) ? 'yes' : 'no'}">`);
-            lines.push(mapBody(texts[m.id] ?? ''));
-            lines.push('</msg>');
-        });
-        lines.push('</scene>');
+            const name = (m.name || role).replace(/"/g, "'");
+            const body = mapBody(content);
+            group.push(`<msg id="${i + 1}" speaker="${name}" role="${role}" target="${selected ? 'yes' : 'no'}">\n${excerpt ? `<part>\n${body}\n</part>` : body}\n</msg>`);
+        }
+        flush();
     }
     lines.push('');
     lines.push(part
