@@ -6,7 +6,7 @@
 import { h, icon, button, iconButton, toggleSwitch, segmented, toast, confirmDialog, openDialog, openPopover, closePopover, openMenu, checkControl } from './dom.js';
 import { computeHunks, revertHunk } from '../diff.js';
 import { buildPrompt, planBatches, replanRemaining, callModel, makeRefinementBridge, reasoningPayload, presetReasoningEffort, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, continuationMessages, toolDeliveryMark, profileUsesChatCompletion, GenerationCancelled } from '../ai.js';
-import { EditApplier, EditStream, explainNoEdits, parseEdits } from '../edits.js';
+import { EditApplier, EditStream, editKey, explainNoEdits, parseEdits } from '../edits.js';
 import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
 import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData, describeRoute, listProfiles, CONNECTION_CURRENT, PRESET_CURRENT } from '../connection.js';
 import { formatDate, formatRelative, truncate, debounce } from '../util.js';
@@ -1276,6 +1276,7 @@ export class EditorView {
         let bestText = '';
         for (const t of candidates.filter((x) => x && x.trim())) {
             const p = parseEdits(t, { final: true });
+            p.edits = p.edits.filter(e => !e.range && e.before != null && e.after != null);
             if (!best || p.edits.length > best.edits.length) {
                 best = p;
                 bestText = t;
@@ -1287,14 +1288,13 @@ export class EditorView {
         }
         const req = await this.buildBatchRequest(run, run.batchIndex);
         const { applier } = req;
-        const key = (e) => `${e.num}\u0000${e.before}\u0000${e.after}`;
-        const have = new Set(applier.received.map(key));
+        const have = new Set(applier.received.map(editKey));
         let added = 0;
         for (const e of best.edits) {
-            if (have.has(key(e))) continue;
-            have.add(key(e));
-            applier.add(e);
-            added++;
+            const key = editKey(e);
+            if (have.has(key)) continue;
+            have.add(key);
+            if (applier.add(e).ok) added++;
         }
         run.received = applier.received.slice();
         run.batchChanges = applier.accepted.slice();
@@ -1426,7 +1426,7 @@ export class EditorView {
         const ids = this.session.ids;
         const targetIds = (v.target?.messageIds ?? ids).filter((id) => ids.includes(id));
         const edits = v.resume?.edits ?? (v.changes ?? []).map((c) => ({ num: ids.indexOf(c.messageId) + 1, before: c.before, after: c.after, reason: c.reason ?? '' }));
-        const keep = (v.resume?.batches?.length > 1 || Boolean(v.resume?.parts?.[0])) && v.resume.batches.flat().every((id) => ids.includes(id));
+        const keep = v.resume?.batches?.length > 0 && v.resume.batches.flat().every((id) => ids.includes(id));
         const run = this.newRun({ targetIds, method: v.method ?? 'auto', instruction: v.instruction ?? '', batches: keep ? v.resume.batches : [targetIds], parts: keep ? v.resume.parts ?? null : null });
         if (keep) run.batchIndex = Math.min(v.resume.batchIndex ?? 0, run.batches.length - 1);
         if (keep) run.partBase = v.resume.partBase ?? null;
@@ -1511,7 +1511,7 @@ export class EditorView {
         // The chat's input / output regex runs on the text the AI writes, as on a normal reply.
         const outputRegex = this.settings.applyRegex === false ? null : await outputRegexer(this.scene);
         const applier = new EditApplier({ scene: this.scene, rawTexts: base, sentTexts: req.promptTexts, targetIds: ids, ranges: req.part ? { [req.part.id]: req.part.sent } : null, outputRegex });
-        if (b === run.batchIndex) for (const e of run.received) applier.add(e);
+        if (b === run.batchIndex) for (const e of run.received) applier.add({ ...e }, { replay: true });
         if (run.sourceVersionId && b === run.batchIndex && run.received.length && run.received.every((e) => e.carried)) {
             // The replay must give back the committed text exactly, or the continuation would change it.
             const now = this.session.headTexts;
@@ -1598,7 +1598,7 @@ export class EditorView {
      */
     previewEdits(applier, text) {
         const copy = new EditApplier({ scene: this.scene, rawTexts: applier.rawTexts, sentTexts: applier.sentTexts, targetIds: [...applier.target], ranges: applier.ranges, outputRegex: applier.outputRegex });
-        for (const e of applier.received) copy.add(e);
+        for (const e of applier.received) copy.add({ ...e }, { replay: true });
         const es = new EditStream(copy);
         const changed = es.feed(text);
         const overlay = {};
@@ -1753,7 +1753,7 @@ export class EditorView {
                     }
                     // A resumed request keeps completed passages once, in history, and lists their numbers.
                     const prior = run.received.length;
-                    const messages = [...req.messages, ...continuationMessages([...applier.completed])];
+                    const messages = [...req.messages, ...this.resumePrompt(applier)];
                     this.lastRequest = { ...req, messages };
                     // Edits replayed from an earlier attempt (regex output may differ slightly).
                     for (const id of applier.changedIds()) this.session.setDraftText(id, applier.build(id).text);
@@ -1778,8 +1778,9 @@ export class EditorView {
                         received = text.length;
                         this.lastReasoning = stats.reasoningText;
                         this.lastText = text;
+                        const revision = es.revision;
                         const changed = es.feed(text, { final });
-                        if (applier.received.length !== run.received.length) {
+                        if (es.revision !== revision) {
                             run.received = applier.received.slice();
                             run.batchChanges = applier.accepted.slice();
                             run.batchWarnings = applier.warnings.slice();
@@ -1883,9 +1884,6 @@ export class EditorView {
                         } else if (!prior && !es.partial) {
                             throw Object.assign(new Error(`AIの応答を解釈できませんでした。${explainNoEdits(raw)}`), { raw });
                         }
-                    }
-                    if (!legacy && es.done && applier.received.some(e => e.range) && applier.completed.size !== ids.length) {
-                        throw Object.assign(new Error('指定された場面の一部が完成していません。'), { raw, incomplete: true });
                     }
                     if (!legacy && !es.done) {
                         throw Object.assign(new Error(es.partial
@@ -2050,7 +2048,9 @@ export class EditorView {
             const done = run.batches.slice(0, run.batchIndex).flat();
             const left = run.targetIds.filter((id) => !done.includes(id) && !changes.some((c) => c.messageId === id) && !all.some((c) => c.messageId === id));
             warnings.unshift(`${stopNote}（${changes.length}件の修正）までを確定しました。${left.length ? `メッセージ ${left.map((id) => `#${this.session.ids.indexOf(id) + 1}`).join(', ')} には修正が届いていません。` : ''}「続きから推敲」で残りを推敲できます。`);
-            // What "continue" needs: the text before the run and every edit so far.
+            // The previous whole-range mode is only replayed from trusted local records.
+            const oldRanges = (run.received ?? []).filter(e => e.range && e.regexed);
+            const oldNumbers = new Set(oldRanges.map(e => e.num));
             resume = {
                 sourceVersionId: run.sourceVersionId ?? run.baseVersionId,
                 batches: run.batches,
@@ -2059,7 +2059,9 @@ export class EditorView {
                 budget: run.budget ?? null,
                 batchIndex: run.batchIndex,
                 // The edits of the batch that was running (replayed by "continue").
-                current: (run.batchChanges ?? []).map((c) => ({ num: this.session.ids.indexOf(c.messageId) + 1, before: c.before, after: c.after, reason: c.reason ?? '' })),
+                current: [...oldRanges, ...(run.batchChanges ?? []).map((c) => ({
+                    num: this.session.ids.indexOf(c.messageId) + 1, before: c.before, after: c.after, reason: c.reason ?? '',
+                })).filter(e => !oldNumbers.has(e.num))],
                 edits: (continued ? changes : all).map((c) => ({ num: this.session.ids.indexOf(c.messageId) + 1, before: c.before, after: c.after, reason: c.reason ?? '' })),
             };
         }
@@ -2317,6 +2319,15 @@ export class EditorView {
     /**
      * Builds the request exactly as it will be sent (also used by the preview).
      */
+    resumePrompt(applier) {
+        const positions = [];
+        this.scene.messages.forEach(({ id }, i) => {
+            if (applier.completed.has(i + 1)) return;
+            for (const span of applier.spans.get(id) ?? []) positions.push([i + 1, span.start, span.end]);
+        });
+        return continuationMessages([...applier.completed], positions);
+    }
+
     completedContext(applier, part) {
         if (part) return null; // The current part's original coordinates must remain fixed.
         return Object.fromEntries([...applier.completed].map(n => {
@@ -2400,7 +2411,7 @@ export class EditorView {
                         baseTexts: req.applier.rawTexts, method: run.method, part: req.part, completedTexts });
                     req.messages = fresh.messages;
                 }
-                req.messages = [...req.messages, ...continuationMessages([...req.applier.completed])];
+                req.messages = [...req.messages, ...this.resumePrompt(req.applier)];
             } else {
                 const targetIds = this.targetIds();
                 const baseTexts = { ...this.session.draft };

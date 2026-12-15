@@ -15,8 +15,7 @@
  * locates an edit (a message number, if the AI writes one, is only a hint). Edits are
  * parsed while the reply is still streaming and applied one by one; the
  * completed blocks are retained locally for playback after an interruption.
- * A generated range uses scope="range" and an exact message number instead
- * of requiring a quotation of the existing text.
+ * The retired scope="range" format is only supported for locally saved records.
  */
 
 import { restoreRegexed } from './regex.js';
@@ -60,6 +59,45 @@ function rangeNumber(attrs) {
 }
 const CLOSE_RE = /<\/edit\b[^>]*>/i;
 const DONE_RE = /<done\s*\/?\s*>|<\/edits\s*>/i;
+// A completion tag in quoted/replacement prose is data, not a terminator.
+function doneBoundary(text) {
+    const tags = /<(\/?)(edit|before|after|reason|done|edits)\b([^>]*)>/gi;
+    let inEdit = false;
+    let field = '';
+    for (const m of text.matchAll(tags)) {
+        const name = m[2].toLowerCase();
+        const closing = Boolean(m[1]);
+        if (field) {
+            if (closing && name === field) field = '';
+            continue;
+        }
+        if ((name === 'done' || name === 'edits') && DONE_RE.test(m[0])) return m.index;
+        if (name === 'edit') inEdit = !closing && !/\/\s*$/.test(m[3]);
+        else if (inEdit && !closing && ['before', 'after', 'reason'].includes(name) && !/\/\s*$/.test(m[3])) field = name;
+    }
+    return -1;
+}
+
+export function editKey(e) {
+    return JSON.stringify([e.num, e.before, e.after]);
+}
+
+function lastEdits(edits) {
+    const keys = new Set();
+    const out = [];
+    for (let i = edits.length - 1; i >= 0; i--) {
+        const e = edits[i];
+        // A malformed block is never a replacement for a completed edit.
+        if (e.before != null && e.after != null && !e.range) {
+            const key = editKey(e);
+            if (keys.has(key)) continue;
+            keys.add(key);
+        }
+        out.push(e);
+    }
+    return out.reverse();
+}
+
 const HEADING_RE = /^\s*\[#\d+[^\]\n]*\]\s*\n/;
 
 /**
@@ -125,6 +163,8 @@ function closedEnd(block, tag) {
 export function parseEdits(raw, { final = false } = {}) {
     let text = visibleText(raw);
     if (final && !/<edit\b/i.test(text) && /<edit\b/i.test(String(raw ?? ''))) text = unwrappedText(raw);
+    const stop = doneBoundary(text);
+    if (stop >= 0) text = text.slice(0, stop);
     const opens = [];
     let m;
     OPEN_RE.lastIndex = 0;
@@ -146,7 +186,7 @@ export function parseEdits(raw, { final = false } = {}) {
         } else if (o.range === undefined) {
             const afterEnd = closedEnd(block, 'after');
             const reasonEnd = closedEnd(block, 'reason');
-            if (afterEnd >= 0 && (i + 1 < opens.length || final || reasonEnd > afterEnd || DONE_RE.test(block.slice(afterEnd)))) {
+            if (afterEnd >= 0 && (i + 1 < opens.length || final || stop >= 0 || reasonEnd > afterEnd)) {
                 const cut = Math.max(afterEnd, reasonEnd);
                 blockEnd = o.body + cut;
                 block = block.slice(0, cut);
@@ -173,9 +213,9 @@ export function parseEdits(raw, { final = false } = {}) {
     const tail = text.slice(end);
     const unclosedRange = /<edit\b([^>]*?)>/i.exec(tail);
     const rangePartial = unclosedRange && rangeNumber(unclosedRange[1]) !== undefined;
-    const done = !rangePartial && DONE_RE.test(tail);
+    const done = !rangePartial && stop >= 0;
     const partial = !done && /<edit\b/i.test(tail);
-    return { edits, done, partial, tail };
+    return { edits: lastEdits(edits), done, partial, tail };
 }
 
 /**
@@ -314,20 +354,22 @@ export class EditApplier {
     resolve(edit, partial = false) {
         const n = Number(edit.num);
         const named = Number.isInteger(n) && n > 0 ? this.scene.messages[n - 1] ?? null : null;
+        const available = (m) => this.target.has(m.id) && !this.completed.has(this.scene.messages.indexOf(m) + 1);
+        if (named && this.completed.has(n)) return { msg: null, loc: null, named };
         const at = (m) => this.locate(this.sentTexts[m.id] ?? '', edit, this.spans.get(m.id) ?? [], this.lastStart.get(m.id) ?? 0, partial, this.ranges[m.id] ?? null);
         // A number, when the AI wrote one, is only a hint.
-        if (named && this.target.has(named.id)) {
+        if (named && available(named)) {
             const loc = at(named);
             if (loc) return { msg: named, loc, named };
         }
         if (!edit.before) {
             // Text for an empty message: only possible when exactly one target is empty.
-            const empty = this.scene.messages.filter((m) => this.target.has(m.id) && !(this.sentTexts[m.id] ?? '').trim());
+            const empty = this.scene.messages.filter((m) => available(m) && !(this.sentTexts[m.id] ?? '').trim());
             return empty.length === 1 ? { msg: empty[0], loc: at(empty[0]), named } : { msg: null, loc: null, named };
         }
         const hits = [];
         this.scene.messages.forEach((m, i) => {
-            if (m === named || !this.target.has(m.id)) return;
+            if (m === named || !available(m)) return;
             const loc = at(m);
             if (loc) hits.push({ msg: m, loc, i });
         });
@@ -341,7 +383,7 @@ export class EditApplier {
     }
 
     /** Resolve by the requested range, never by content or another message. */
-    passage(edit, preview = false) {
+    passage(edit) {
         const msg = Number.isSafeInteger(edit.num) ? this.scene.messages[edit.num - 1] : null;
         if (!msg || !this.target.has(msg.id) || edit.before != null || !edit.after?.trim()) return null;
         const sent = this.sentTexts[msg.id] ?? '';
@@ -349,7 +391,7 @@ export class EditApplier {
         const [a, b] = range ?? [0, sent.length];
         if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < 0 || b < a || b > sent.length || (range && a === b)) return null;
         const before = sent.slice(a, b);
-        let after = !preview && this.outputRegex && !edit.regexed ? this.outputRegex(msg.id, edit.after) : edit.after;
+        let after = this.outputRegex && !edit.regexed ? this.outputRegex(msg.id, edit.after) : edit.after;
         if (!after.trim() || /<scene\b[^>]*\bboundary="SV-[^"]+"/i.test(after)) return null;
         if (range) {
             // Do not fuse the new passage with outside text at a line/sentence cut.
@@ -381,14 +423,15 @@ export class EditApplier {
             : this.accept({ ...edit, before, after }, msg, loc);
     }
 
-    add(edit) {
-        if (edit.range) return this.addPassage(edit);
+    add(edit, { replay = false } = {}) {
+        // Only local, previously accepted 1.9.25 records may use the old range mode.
+        if (edit.range && replay && edit.regexed) return this.addPassage(edit);
         const received = () => this.received.push(edit);
         const reject = (text, id = null) => {
             if (text) this.warnings.push(text);
             return { ok: false, messageId: id };
         };
-        if (edit.before == null || edit.after == null) {
+        if (edit.range || edit.before == null || edit.after == null) {
             received();
             return reject('形式が不完全な修正（<before> か <after> がない）を無視しました。');
         }
@@ -506,15 +549,27 @@ export class EditApplier {
      * @returns {{messageId: string, text: string}|null}
      */
     preview(edit) {
-        if (edit.range) {
-            const result = this.passage(edit, true);
-            if (!result || this.completed.has(edit.num) || this.spans.has(result.msg.id)) return null;
-            return { messageId: result.msg.id, text: this.build(result.msg.id, { ...result.loc.span, seq: Infinity }).text };
-        }
+        if (edit.range) return null;
         if (!edit.before) return null;
         const { msg, loc } = this.resolve(edit, !edit.afterComplete);
         if (!msg || !loc || typeof loc === 'string') return null;
         return { messageId: msg.id, text: this.build(msg.id, { ...loc.span, seq: Infinity }).text };
+    }
+
+    checkpoint() {
+        return {
+            received: this.received.slice(), accepted: this.accepted.slice(), warnings: this.warnings.slice(),
+            spans: new Map([...this.spans].map(([id, spans]) => [id, spans.slice()])),
+            lastStart: new Map(this.lastStart), completed: new Set(this.completed), seq: this.seq, cursor: this.cursor,
+        };
+    }
+
+    rewind(checkpoint) {
+        Object.assign(this, {
+            ...checkpoint, received: checkpoint.received.slice(), accepted: checkpoint.accepted.slice(),
+            warnings: checkpoint.warnings.slice(), lastStart: new Map(checkpoint.lastStart), completed: new Set(checkpoint.completed),
+            spans: new Map([...checkpoint.spans].map(([id, spans]) => [id, spans.slice()])),
+        });
     }
 
     /** Ids of the messages changed so far. */
@@ -578,7 +633,10 @@ export class EditStream {
         this.done = false;
         this.partial = false;
         this.tail = '';
-        this.lastLength = -1;
+        this.lastText = null;
+        this.snapshot = applier.checkpoint();
+        this.keys = [];
+        this.revision = 0;
     }
 
     /**
@@ -586,18 +644,30 @@ export class EditStream {
      * @returns {string[]} ids of messages changed by the new edits
      */
     feed(text, { final = false } = {}) {
-        if (text.length === this.lastLength && !final) return [];
-        this.lastLength = text.length;
+        if (text === this.lastText && !final) return [];
+        this.lastText = text;
         const r = parseEdits(text, { final });
         this.done = r.done;
         this.partial = r.partial;
         this.tail = r.tail;
+        const keys = r.edits.map(e => JSON.stringify(e));
+        const append = this.keys.length <= keys.length && this.keys.every((k, i) => k === keys[i]);
         const changed = new Set();
-        for (let i = this.count; i < r.edits.length; i++) {
-            const res = this.applier.add(r.edits[i]);
+        if (!append) {
+            // A later duplicate superseded an earlier block. Replay this
+            // response in its final order, preserving earlier requests.
+            for (const id of this.applier.changedIds()) changed.add(id);
+            this.applier.rewind(this.snapshot);
+            this.count = 0;
+        }
+        const start = this.count;
+        for (let i = start; i < r.edits.length; i++) {
+            const res = this.applier.add({ ...r.edits[i] });
             if (res.ok) changed.add(res.messageId);
         }
-        this.count = Math.max(this.count, r.edits.length);
+        if (!append || keys.length > start) this.revision++;
+        this.count = keys.length;
+        this.keys = keys;
         return [...changed];
     }
 
@@ -629,7 +699,7 @@ export function explainNoEdits(raw) {
         }
         return `AIの応答（${len}）に修正（<edit>…</edit>）が一つも含まれていませんでした。`;
     }
-    if (!/<before\s*>|\bscope\s*=\s*["']?range\b/i.test(text) || !/<after\s*>|<after\s*\/>/i.test(text)) {
+    if (!/<before\s*>/i.test(text) || !/<after\s*>|<after\s*\/>/i.test(text)) {
         return `AIの応答（${len}）に <edit> が${opens}個ありましたが、<before>…</before> と <after>…</after> の形になっていませんでした。`;
     }
     const sample = (text.match(/<edit\b[^>]*>/i) ?? [''])[0].slice(0, 60);

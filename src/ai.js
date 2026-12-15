@@ -24,16 +24,18 @@ const LEGACY_SYSTEM = `あなたは熟練した小説・ロールプレイ文章
 const LEGACY_GUIDE = '文章表現、描写、構成、テンポ、自然さを総合的に見直し、シーン全体の完成度を高めてください。誤字脱字・不自然な言い回し・重複表現の修正、情景や感情の描写の補強、文のリズムの調整を含みます。';
 
 const FORMAT_RULES = `## 場面の返し方
-指定されたメッセージ番号ごとに、指定範囲の完成した本文だけを次の形式で返してください。
+指定範囲を続きとして書き上げる中で、改善したい箇所を見つけたら、箇所ごとに <edit> を出してください。
 
-<edit id="番号" scope="range">
-<after>ここに完成した場面の本文</after>
-<reason>描写や展開の意図を日本語で簡潔に</reason>
+<edit id="メッセージ番号">
+<before>履歴にあるその箇所の原文</before>
+<after>書き上げた、その箇所の文</after>
+<reason>改善の意図を日本語で簡潔に</reason>
 </edit>
 
-- 指定された順に、各番号につき1ブロックを書いてください。
-- 指定範囲の最初から末尾までを書き、範囲の外は返さないでください。見出しや境界の目印も本文に含めません。
-- すべて書き終えたら <done/> と書いてください。前置きやコードブロックは不要です。`;
+- <before> には、履歴の対象範囲内にある原文を一字一句そのまま入れてください。<after> には、その箇所の改善後の文を入れてください。
+- <before> と <after> はそれぞれ1〜2文。未変更の部分は出力しないでください。同じ文が複数ある場合は、対象範囲内で箇所が一意になるように原文を選んでください。
+- 指定範囲の冒頭から順に改善箇所だけを出力し、範囲外の本文・見出し・目印は含めないでください。
+- 改善点をすべて出し終えたら <done/> で終えてください。改善点がなければ <done/> だけを返してください。前置きやコードブロックは不要です。`;
 
 export const SCENE_FORMAT_HISTORY = 'history';
 export const SCENE_FORMAT_SINGLE = 'single';
@@ -387,11 +389,14 @@ export function replanRemaining({ batches, parts, batchIndex, hasEdits, head, dr
     return out;
 }
 
-/** Resume a stopped response by ID only; never quote source or previous output. */
-export function continuationMessages(completedNumbers) {
-    if (!completedNumbers.length) return [];
-    const labels = completedNumbers.map(n => `#${n}`).join('、');
-    return [{ role: 'user', content: `${labels} の指定範囲は完成済みです。その番号は出力せず、残りの番号について、各指定範囲の先頭から同じ形式で場面を書き上げてください。残りがなければ <done/> だけを返してください。` }];
+/** Resume by position alone, without quoting source or earlier output. */
+export function continuationMessages(completedNumbers, positions = []) {
+    if (!completedNumbers.length && !positions.length) return [];
+    const lines = [];
+    if (completedNumbers.length) lines.push(`${completedNumbers.map(n => `#${n}`).join('、')} の指定範囲は完成済みです。その範囲は再出力しないでください。`);
+    if (positions.length) lines.push(`反映済みの位置（各履歴本文の先頭を0とした文字位置）: ${positions.map(([n, start, end]) => `#${n}: ${start}〜${end}`).join('、')}。これらの改善を繰り返さないでください。`);
+    lines.push('未出力の改善点だけを同じ形式で返し、<done/> で終えてください。残りがなければ <done/> だけを返してください。');
+    return [{ role: 'user', content: lines.join('\n') }];
 }
 
 /** Rough token estimate good enough for warnings (CJK ≈ 1 token / char). */

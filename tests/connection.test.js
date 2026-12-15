@@ -55,7 +55,7 @@ test('the task takes the chat history slot; taskLast puts it last', () => {
     assert.deepEqual(std.map((m) => m.role), ['system', 'assistant', 'system', 'user', 'system', 'assistant']);
     const hist = assembleMessages({ preset: p, history: [{ role: 'user', content: 'U' }, { role: 'assistant', content: 'A' }], taskText });
     assert.deepEqual(hist.map((m) => m.content.slice(0, 4)), ['MAIN', 'U', 'A', 'IN C', taskText.slice(0, 4), 'POST', 'ASSI']);
-    assert.match(std[3].content, /<edit id="番号" scope="range">/);
+    assert.match(std[3].content, /<edit id="メッセージ番号">/);
     assert.match(std[1].content, /<msg id="1"/);
     assert.doesNotMatch(std[3].content, /<msg id="1"/);
     const last = assembleMessages({ preset: p, history, taskText, layout: LAYOUT_TASK_LAST });

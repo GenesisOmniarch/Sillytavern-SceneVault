@@ -20,7 +20,7 @@ test('prompt marks targets and includes instruction', () => {
     assert.doesNotMatch(p.taskText, /花子は笑った/);
     assert.match(p.prompt, /もっと詩的に/);
     assert.match(p.prompt, /メッセージ番号 2 のみ/);
-    assert.match(p.systemPrompt, /<edit id="番号" scope="range">/);
+    assert.match(p.systemPrompt, /<edit id="メッセージ番号">/);
     assert.doesNotMatch(p.systemPrompt, /<revised/);
 });
 

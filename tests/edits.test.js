@@ -156,8 +156,8 @@ test('explainNoEdits describes the reply', () => {
 test('message numbers in any form: id="3-1", id="[#2 名前]", full-width, extra attributes, message=', () => {
     const raw = [
         '<edit id="2-1"><before>x</before><after>y</after></edit>',
-        '<edit id="[#2 C]" note="a"><before>x</before><after>y</after></edit>',
-        '<edit id="２"><before>x</before><after>y</after></edit>',
+        '<edit id="[#2 C]" note="a"><before>xx</before><after>y</after></edit>',
+        '<edit id="２"><before>xxx</before><after>y</after></edit>',
         '<edit message="3" kind="replace"><before>x</before><after>y</after></edit>',
         '<edit id=#1><before>x</before><after>y</after></edit>',
     ].join('\n');
@@ -183,7 +183,7 @@ test('edits without numbers: located by <before>, in scene order when the text r
     const es = new EditStream(ap);
     es.feed('<edit><before>雨だった。</before><after>冷たい雨だった。</after></edit>'
         + '<edit><before>笑った</before><after>微笑んだ</after></edit>'
-        + '<edit><before>笑った</before><after>微笑んだ</after></edit><done/>');
+        + '<edit><before>笑った</before><after>笑みを浮かべた</after></edit><done/>');
     assert.deepEqual(ap.accepted.map((c) => c.messageId), ['b', 'b', 'c']);
     assert.equal(ap.build('a').text, '彼女は笑った。');
 });
@@ -234,42 +234,69 @@ test('the text the AI writes goes through the output regex; the rest of the mess
     assert.equal(ap.texts().texts.a, '彼は…そう言った。\n彼女は…笑った。');
 });
 
-const passage = (num, after) => `<edit id="${num}" scope="range"><after>${after}</after><reason>場面の流れ</reason></edit>`;
-
-test('a generated passage targets the exact numbered range even in repeated text', () => {
-    const base = { a: '同じ台詞', b: '同じ台詞'.repeat(220) + '前置き\n同じ台詞\n後続', c: '同じ台詞' };
-    const start = base.b.lastIndexOf('同じ台詞');
-    const applier = new EditApplier({ scene, rawTexts: base, targetIds: ['b'], ranges: { b: [start, start + '同じ台詞\n'.length] } });
-    const stream = new EditStream(applier);
-    assert.deepEqual(stream.feed(passage(1, '対象外') + passage('2-1', '不正') + passage(2, '新しい台詞') + '<done/>'), ['b']);
-    assert.equal(applier.texts().texts.b, base.b.slice(0, start) + '新しい台詞\n後続');
-    assert.equal(applier.texts().texts.a, base.a);
-    assert.equal(applier.texts().texts.c, base.c);
-    assert.deepEqual([...applier.completed], [2]);
-    assert.equal(applier.add(parseEdits(passage(2, '別の本文')).edits[0]).repeated, true);
-});
-
-test('an unclosed range block is not applied and cannot signal done', () => {
-    const a = new EditApplier({ scene, rawTexts: texts, targetIds: ['b'] });
+test('before-less wire edits are ignored in both formats; only trusted range records replay', () => {
+    const a = new EditApplier({ scene, rawTexts: texts, targetIds: ['b', 'c'] });
     const stream = new EditStream(a);
-    const cutoff = '<edit id="2" scope="range"><after>途中まで';
-    stream.feed(cutoff);
-    assert.equal(stream.tentative().text, '途中まで');
-    stream.feed(cutoff + '</after><done/>', { final: true });
-    assert.equal(stream.done, false);
-    assert.equal(stream.partial, true);
+    stream.feed('<edit id="2"><after>第一幕</after></edit><edit id="2" scope="range"><after>第二幕</after></edit><done/>');
+    assert.equal(a.accepted.length, 0);
     assert.equal(a.build('b').text, texts.b);
+    assert.equal(stream.done, true);
+    a.add({ num: 2, before: null, after: '保存済み本文', reason: '', range: true, regexed: true }, { replay: true });
+    assert.deepEqual([...a.completed], [2]);
+    assert.equal(a.build('b').text, '保存済み本文');
+    assert.equal(a.add({ num: 3, before: 'mat', after: 'floor' }).ok, true);
 });
 
-test('unchanged passages are complete, and completed passages replay without rerunning output regex', () => {
-    const opts = { scene, rawTexts: texts, targetIds: ['b', 'c'], outputRegex: (_, t) => t.startsWith('第') ? t + '。' : t };
-    const a = new EditApplier(opts);
-    const stream = new EditStream(a);
-    stream.feed(passage(2, '第一幕') + passage(3, texts.c) + '<done/>');
-    assert.deepEqual([...a.completed], [2, 3]);
-    const replay = new EditApplier(opts);
-    for (const e of a.received) replay.add({ ...e, carried: true });
-    assert.deepEqual([...replay.completed], [2, 3]);
-    assert.equal(replay.build('b').text, '第一幕。');
-    assert.equal(replay.build('c').text, texts.c);
+test('last duplicate wins in final order even when streamed one character at a time', () => {
+    const raw = edit(2, '鐘', '鈴', '旧理由') + edit(2, '机', '台', '別箇所')
+        + edit(2, '鐘', '鈴', '最終理由') + edit(3, '鐘', '鈴', '別メッセージ')
+        + '<done/>' + edit(2, '鈴', '花', '終了後') + edit(1, '外', '中', '終了後');
+    const expected = [['b', '別箇所'], ['b', '最終理由'], ['c', '別メッセージ']];
+    for (const streaming of [false, true]) {
+        const base = { a: '外', b: '鐘！ 机！ 鐘！', c: '鐘！' };
+        const a = new EditApplier({ scene, rawTexts: base, targetIds: ['a', 'b', 'c'] });
+        const stream = new EditStream(a);
+        if (streaming) for (let i = 1; i <= raw.length; i++) stream.feed(raw.slice(0, i));
+        stream.feed(raw, { final: true });
+        assert.equal(stream.done, true);
+        assert.deepEqual(a.accepted.map(e => [e.messageId, e.reason]), expected);
+        assert.equal(a.received.length, 3);
+        assert.deepEqual(a.texts().texts, { a: '外', b: '鐘！ 台！ 鈴！', c: '鈴！' });
+        assert.equal(stream.tentative(), null);
+    }
+});
+
+test('a duplicate replay cannot undo changes accepted during an earlier response', () => {
+    const base = { ...texts, b: '秋の空。鈴の音。' };
+    const a = new EditApplier({ scene, rawTexts: base, targetIds: ['b'] });
+    new EditStream(a).feed(edit(2, '秋の空', '晴れた空', '確定') + '<done/>');
+    const second = new EditStream(a);
+    const body = edit(2, '鈴の音', '鐘の音', '仮');
+    second.feed(body);
+    second.feed(body + edit(2, '鈴の音', '鐘の音', '最終') + '<done/>');
+    assert.equal(a.build('b').text, '晴れた空。鐘の音。');
+    assert.deepEqual(a.accepted.map(e => e.reason), ['確定', '最終']);
+});
+
+test('done ignores all following blocks but not literal tags inside payloads or reasoning', () => {
+    assert.deepEqual(parseEdits('<done/>' + edit(2, 'x', 'y')).edits, []);
+    const r = parseEdits('<think><done/></think>' + edit(2, 'literal <done/>', 'a <done/> b', 'mentions <done/>')
+        + '<done/><edit><before>after');
+    assert.equal(r.done, true);
+    assert.equal(r.partial, false);
+    assert.equal(r.edits[0].before, 'literal <done/>');
+    assert.equal(r.edits[0].after, 'a <done/> b');
+    assert.equal(r.edits[0].reason, 'mentions <done/>');
+    const omittedClose = parseEdits('<edit id="2"><before>鐘</before><after>鈴</after><done/>');
+    assert.equal(omittedClose.done, true);
+    assert.equal(omittedClose.edits.length, 1);
+});
+
+test('repeated quotes in split history change only the selected slice', () => {
+    const line = '雨が降る。';
+    const raw = { ...texts, b: line.repeat(3) };
+    const a = new EditApplier({ scene, rawTexts: raw, targetIds: ['b'], ranges: { b: [line.length, 2 * line.length] } });
+    new EditStream(a).feed(edit(2, line, '霧が出る。', '前') + edit(2, line, '霧が出る。', '後') + '<done/>');
+    assert.equal(a.build('b').text, line + '霧が出る。' + line);
+    assert.deepEqual(a.accepted.map(e => e.reason), ['後']);
 });

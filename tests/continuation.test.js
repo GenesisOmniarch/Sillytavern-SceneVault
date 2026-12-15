@@ -1,14 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EditorView } from '../src/ui/editor.js';
-import { callModel, continuationMessages, replanRemaining } from '../src/ai.js';
+import { callModel, replanRemaining } from '../src/ai.js';
 import { EditApplier, EditStream } from '../src/edits.js';
 
 const scene = { messages: [{ id: 'a', name: '秋津', role: 'user' }, { id: 'b', name: '凛', role: 'user' }] };
 const raw = { a: '外を見た。', b: '扉が開く。\n「待って」と凛が呼んだ。\n扉が閉じる。' };
 const from = raw.b.indexOf('「'), to = raw.b.indexOf('扉が閉じる。');
 const part = { id: 'b', start: from, end: to, index: 1, count: 2 };
-const block = (num, text) => `<edit id="${num}" scope="range"><after>${text}</after></edit>`;
+const block = (num, text) => `<edit id="${num}"><before>「待って」と凛が呼んだ。</before><after>${text}</after></edit>`;
 
 test('editor request and retry reach the Chat Completion transport without an extra source copy', async t => {
     let outgoing;
@@ -33,12 +33,15 @@ test('editor request and retry reach the Chat Completion transport without an ex
         const needle = raw.b.slice(from, to);
         assert.equal(outgoing.map(m => m.content).join('').split(needle).length - 1, 1);
         assert.equal(outgoing.find(m => m.content.includes(needle)).role, 'assistant');
-        assert.doesNotMatch(outgoing.at(-1).content, /<before>|<part>|推敲|校正|書き直|抜き出/);
+        assert.doesNotMatch(outgoing.at(-1).content, /<part>|推敲|校正|書き直|抜き出/);
+        assert.match(outgoing.at(-1).content, /書き上げる/);
+        assert.match(outgoing.at(-1).content, /<before>.*一字一句そのまま/);
+        assert.match(outgoing.at(-1).content, /1〜2文/);
         new EditStream(run).feed(rawAnswer, { final: true });
         assert.equal(run.build('b').text, '扉が開く。\n凛が振り返った。\n扉が閉じる。');
-        await callModel({ ...req, messages: [...req.messages, ...continuationMessages([...run.completed])] });
+        await callModel({ ...req, messages: [...req.messages, ...editor.resumePrompt(run)] });
         assert.equal(outgoing.map(m => m.content).join('').split(needle).length - 1, 1);
-        assert.match(outgoing.at(-1).content, /#2 の指定範囲は完成済み/);
+        assert.match(outgoing.at(-1).content, /反映済みの位置.*#2:/);
         assert.doesNotMatch(outgoing.at(-1).content, /待って|振り返った/);
     }
 });
