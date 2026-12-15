@@ -94,3 +94,49 @@ test('diagnostics distinguish an unloaded bridge, a changed payload, and a provi
     assert.equal(prepare('openrouter', messages, report), null);
     assert.deepEqual(status, [{ code: 'not_loaded' }, { code: 'payload_changed' }, { code: 'source_excluded' }]);
 });
+
+test('full-message bridge adopts preset/card/persona changes while preserving metadata and resumed tail', t => {
+    const body = [
+        { role: 'system', content: '文体の設定', name: 'preset' },
+        { role: 'system', content: 'カード本文', name: 'card' },
+        { role: 'system', content: 'ペルソナ本文', name: 'persona' },
+        message('<part>春の朝</part>'),
+    ];
+    const tail = [{ role: 'assistant', content: '<edit>受理済み</edit>' }, message('続けてください。')];
+    const messages = [...body, ...tail];
+    let call;
+    globalThis.GeminiInputObfuscatorJA = {
+        prepareSceneVaultMessages(args) {
+            call = args;
+            args.onStatus({ code: 'applied', inserted: 4 });
+            return {
+                messages: [...args.messages.slice(0, args.baseLength).map(x => ({ role: x.role, content: x.content + '#' })), ...args.messages.slice(args.baseLength)],
+                restoreText: text => text.replace(/#$/, ''),
+            };
+        },
+        prepareSceneVault() { assert.fail('legacy bridge should not be used'); },
+    };
+    t.after(() => { delete globalThis.GeminiInputObfuscatorJA; });
+    const prepare = makeRefinementBridge({ bodies: ['春の朝'], messages: body, compose: () => assert.fail('legacy compose should not run') });
+    const states = [];
+    const result = prepare('makersuite', messages, status => states.push(status), true);
+    assert.equal(call.baseLength, 4);
+    assert.equal(call.hasTools, true);
+    assert.deepEqual(result.messages.slice(0, 4), body.map(m => ({ ...m, content: m.content + '#' })));
+    assert.deepEqual(result.messages.slice(4), tail);
+    assert.deepEqual(states, [{ code: 'applied', inserted: 4 }]);
+});
+
+test('full-message bridge discards results that do not restore to original message text', t => {
+    const messages = [message('春の朝')];
+    globalThis.GeminiInputObfuscatorJA = {
+        prepareSceneVaultMessages() {
+            return { messages: [message('別の内容')], restoreText: s => s };
+        },
+    };
+    t.after(() => { delete globalThis.GeminiInputObfuscatorJA; });
+    const states = [];
+    const got = bridge(messages)('makersuite', messages, status => states.push(status));
+    assert.equal(got, null);
+    assert.deepEqual(states, [{ code: 'format' }]);
+});
