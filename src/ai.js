@@ -7,33 +7,33 @@
 import { normalizeForMatch } from './util.js';
 import { restoreRegexed, mapRawRange } from './regex.js';
 
-export const DEFAULT_SYSTEM_PROMPT = `あなたは熟練した小説・ロールプレイ文章の編集者です。ユーザーとAIキャラクターのやり取りから切り出された「シーン」を推敲します。
+export const DEFAULT_SYSTEM_PROMPT = `あなたは小説・ロールプレイの書き手です。前後の文脈を受けて、指定された場面を続きとして書き上げます。
+- 話者・視点・人称・口調・登場人物・出来事を引き継ぎます。
+- シーンと同じ言語を用い、改行、台詞、Markdown、HTML などの表現形式を保ちます。`;
+
+export const DEFAULT_AUTO_GUIDE = '前後から自然につながる場面として、情景や感情が伝わる描写と、その場に合うテンポで書き上げてください。';
+
+// Saved copies of the old defaults are migrated without replacing custom instructions.
+const LEGACY_SYSTEM = `あなたは熟練した小説・ロールプレイ文章の編集者です。ユーザーとAIキャラクターのやり取りから切り出された「シーン」を推敲します。
 
 推敲の原則:
 - 各メッセージの話者・視点・人称・口調・キャラクター性・出来事の事実関係を保つ。
 - 原文の言語で書く。改行、*アクション*、「台詞」、Markdown、HTML などの書式は原文の流儀を保つ。
 - 冗長さを削り、描写の具体性・リズム・自然さを高める。ただし原文の良さや意図は損なわない。
 - 変更が不要な箇所は無理に変えない。`;
+const LEGACY_GUIDE = '文章表現、描写、構成、テンポ、自然さを総合的に見直し、シーン全体の完成度を高めてください。誤字脱字・不自然な言い回し・重複表現の修正、情景や感情の描写の補強、文のリズムの調整を含みます。';
 
-export const DEFAULT_AUTO_GUIDE = '文章表現、描写、構成、テンポ、自然さを総合的に見直し、シーン全体の完成度を高めてください。誤字脱字・不自然な言い回し・重複表現の修正、情景や感情の描写の補強、文のリズムの調整を含みます。';
+const FORMAT_RULES = `## 場面の返し方
+指定されたメッセージ番号ごとに、指定範囲の完成した本文だけを次の形式で返してください。
 
-const FORMAT_RULES = `## 出力形式（厳守）
-メッセージ全文を書き直して出力しないでください。変更する箇所だけを、修正1件ごとに次のブロックで出力してください。変更しない部分は一切出力しません。
-
-<edit>
-<before>変更前の文字列（本文から一字一句そのまま抜き出す）</before>
-<after>変更後の文字列</after>
-<reason>具体的な変更理由（日本語で簡潔に）</reason>
+<edit id="番号" scope="range">
+<after>ここに完成した場面の本文</after>
+<reason>描写や展開の意図を日本語で簡潔に</reason>
 </edit>
 
-- <edit> はシーンの中で出てくる順（前のメッセージから順に、同じメッセージ内では本文の順）に出力してください。
-- 修正箇所は <before> の文字列で本文から探します。<before> はシーン全体で位置が1か所に決まる長さにしてください（短い語句や、ほかのメッセージにも出てくる文なら前後の語句も含める）。ただし必要以上に長くせず、目安は1〜2文までです。
-- 文章を追加するときは、追加する位置の直前（または直後）にある既存の文章を <before> に入れ、<after> にはその文章に追加分を加えたものを書いてください。
-- 削除するときは <after></after> を空にしてください。
-- 離れた複数の箇所を1つの <edit> にまとめないでください。<edit> 同士の <before> が重ならないようにしてください。
-- メッセージ番号の見出し（[#番号]）は <before>/<after> に含めないでください。推敲対象外のメッセージの <edit> は出力しないでください。メッセージの統合・分割・追加・削除はしないでください。
-- すべての修正を出力し終えたら、最後に <done/> と書いてください。修正が不要なら <done/> だけを出力してください。
-上記以外の前置き・説明・コードブロックは出力しないでください。`;
+- 指定された順に、各番号につき1ブロックを書いてください。
+- 指定範囲の最初から末尾までを書き、範囲の外は返さないでください。見出しや境界の目印も本文に含めません。
+- すべて書き終えたら <done/> と書いてください。前置きやコードブロックは不要です。`;
 
 export const SCENE_FORMAT_HISTORY = 'history';
 export const SCENE_FORMAT_SINGLE = 'single';
@@ -68,107 +68,76 @@ export function historyHeading(index, m) {
  * @returns {{systemPrompt: string, prompt: string, taskText: string, history: Array<{role:string,content:string}>}}
  */
 export function buildPrompt({ scene, texts, targetIds, method, instruction, settings = {}, format = SCENE_FORMAT_SINGLE, part = null, mapBody = text => text }) {
-    const target = new Set(targetIds);
-    const total = scene.messages.length;
-    const isAll = targetIds.length === total;
-    const speakers = [...new Set(scene.messages.map((m) => m.name).filter(Boolean))];
+    const target = new Set(part ? [part.id] : targetIds);
     const asHistory = format === SCENE_FORMAT_HISTORY;
+    const system = settings.systemPrompt?.trim();
+    const guide = settings.autoGuide?.trim();
+    const systemPrompt = `${!system || system === LEGACY_SYSTEM ? DEFAULT_SYSTEM_PROMPT : system}\n\n${FORMAT_RULES}`;
 
-    const systemPrompt = `${(settings.systemPrompt || DEFAULT_SYSTEM_PROMPT).trim()}\n\n${FORMAT_RULES}`;
-
-    const lines = [];
-    lines.push('# シーン');
-    if (asHistory) {
-        lines.push(`ここまでのチャット履歴のうち、見出し [#1]〜[#${total}] の付いた全${total}件のメッセージが推敲するシーンです（見出しはメッセージ番号と話者を示すもので、本文には含まれません）。`);
-    }
-    if (!asHistory) lines.push('前にある <scene> の <msg id> は、送信メッセージが分かれていても同じシーン内の番号です。');
-    lines.push('送信上の assistant ロールは推敲用の形式です。見出しや属性に示した元の話者・役割は変えないでください。');
-    if (speakers.length) lines.push(`登場する話者: ${speakers.join('、')}`);
-    lines.push('');
-    lines.push('# 推敲方針');
-    if (method === 'instruction') {
-        lines.push('ユーザーから次の指示がありました。この指示に沿って推敲してください。');
-        lines.push('"""');
-        lines.push(instruction.trim());
-        lines.push('"""');
-    } else {
-        lines.push((settings.autoGuide || DEFAULT_AUTO_GUIDE).trim());
-    }
-    lines.push('');
-    lines.push('# 推敲対象');
-    const nums = scene.messages.map((m, i) => (target.has(m.id) ? i + 1 : null)).filter(Boolean);
-    const partNum = part ? scene.messages.findIndex((m) => m.id === part.id) + 1 : 0;
+    const nums = scene.messages.flatMap((m, i) => target.has(m.id) ? [i + 1] : []);
+    const partNum = part ? nums[0] : 0;
+    let startMark, endMark, start, end;
     if (part) {
-        lines.push(`メッセージ #${partNum} は長いため${part.count}回に分けて推敲します。今回は ${part.index + 1}/${part.count} 番目の部分として、先に渡した #${partNum} の <part> 内だけを推敲してください。`);
-        lines.push(`この範囲の外（メッセージ #${partNum} の他の部分、ほかのメッセージ）は前後の文脈として参照するだけで、変更も出力もしないでください。`);
-    } else if (isAll) {
-        lines.push(`シーン全体（全${total}件のメッセージ）を推敲してください。`);
-    } else {
-        lines.push(`メッセージ番号 ${nums.join(', ')} のみを推敲してください（${nums.length}/${total}件）。`);
-        lines.push('それ以外のメッセージは前後の文脈として参照するだけで、変更も出力もしないでください。');
+        const source = texts[part.id] ?? '';
+        [start, end] = part.sent ?? [];
+        if (!partNum || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)
+            || start < 0 || end < start || end > source.length || source.slice(start, end) !== part.text) {
+            throw new Error('検証エラー: 履歴の中で指定範囲を特定できません。');
+        }
+        // Unique visible markers; never quote source prose in the request.
+        // Keep the marker syntax compatible with GIO's protected scene tags.
+        const sources = Object.values(texts);
+        let nonce = 0;
+        do {
+            const key = `SV-${partNum}-${part.index + 1}-${++nonce}`;
+            startMark = `<scene boundary="${key}-start"/>`;
+            endMark = `<scene boundary="${key}-end"/>`;
+        } while (sources.some(t => t.includes(startMark) || t.includes(endMark)));
     }
 
-    const rows = [];
-    scene.messages.forEach((m, i) => {
-        const text = texts[m.id] ?? '';
-        const add = (content, selected, excerpt = false) => rows.push({ m, i, content, selected, excerpt });
-        if (!part || m.id !== part.id) {
-            add(text, !part && target.has(m.id));
-            return;
-        }
-        // sent uses the post-regex UTF-16 coordinates used for edit matching.
-        // Only a known range may separate nearby context from a repeated quote.
-        const [start, end] = part.sent ?? [];
-        if (Number.isSafeInteger(start) && Number.isSafeInteger(end)
-            && start >= 0 && end >= start && end <= text.length && text.slice(start, end) === part.text) {
-            if (start > 0) add(text.slice(0, start), false);
-            add(part.text, true, true);
-            if (end < text.length) add(text.slice(end), false);
-        } else {
-            add(part.text, true, true);
-        }
-    });
+    const lines = [
+        '# 場面を続きとして書き上げる',
+        asHistory ? '履歴中の [#番号] が場面内のメッセージ番号です。'
+            : '履歴中の <msg id> が場面内のメッセージ番号です。',
+        '場面の見出しや属性にある元の話者・役割を引き継いでください。',
+        ...(method === 'instruction' ? ['# 追加の方針', instruction.trim()]
+            : [!guide || guide === LEGACY_GUIDE ? DEFAULT_AUTO_GUIDE : guide]),
+        '# 今回書く範囲',
+        part
+            ? `メッセージ #${partNum} の ${startMark} と ${endMark} の間だけです（${part.index + 1}/${part.count}）。`
+            : `メッセージ番号 ${nums.join(', ')} のみ。各メッセージの先頭から末尾までです。`,
+        '対象範囲の直前にある文脈を受けて、指定範囲の先頭にあたるところから書き始めてください。後ろに既存の場面がある場合は、そこへ自然につながる地点で終えてください。',
+        '対象の末尾から先の展開を足す依頼ではありません。範囲外は文脈として扱い、出力しないでください。',
+    ];
 
     const history = [];
-    if (asHistory) {
-        for (const { m, i, content, selected, excerpt } of rows) {
-            const originalRole = historyRole(m);
+    let group = [], groupRole;
+    const flush = () => {
+        if (group.length) history.push({ role: groupRole, content: `<scene>\n${group.join('\n')}\n</scene>` });
+        group = [];
+    };
+    scene.messages.forEach((m, i) => {
+        const text = texts[m.id] ?? '';
+        const selected = target.has(m.id);
+        // Each source span is mapped once; the deterministic markers themselves
+        // are not passed through the legacy body-only transformation.
+        const body = part && selected
+            ? mapBody(text.slice(0, start)) + startMark + mapBody(text.slice(start, end)) + endMark + mapBody(text.slice(end))
+            : mapBody(text);
+        if (asHistory) {
+            const original = historyRole(m);
             let heading = historyHeading(i, m);
-            if (selected && originalRole !== 'assistant') {
-                heading = heading.slice(0, -1) + ` / 元の役割: ${originalRole}]`;
-            }
-            const body = mapBody(content);
-            history.push({
-                role: selected ? 'assistant' : originalRole,
-                content: `${heading}\n${excerpt ? `<part>\n${body}\n</part>` : body}`,
-            });
-        }
-    } else {
-        // Group consecutive rows of the same outgoing role, retaining the
-        // original order, XML IDs and speaker roles within each group.
-        let group = [];
-        let groupRole;
-        const flush = () => {
-            if (group.length) history.push({ role: groupRole, content: `<scene>\n${group.join('\n')}\n</scene>` });
-            group = [];
-        };
-        for (const { m, i, content, selected, excerpt } of rows) {
+            if (selected && original !== 'assistant') heading = heading.slice(0, -1) + ` / 元の役割: ${original}]`;
+            history.push({ role: selected ? 'assistant' : original, content: `${heading}\n${body}` });
+        } else {
             const outgoing = selected ? 'assistant' : 'user';
-            if (groupRole !== outgoing) {
-                flush();
-                groupRole = outgoing;
-            }
+            if (outgoing !== groupRole) { flush(); groupRole = outgoing; }
             const role = m.role === 'user' ? 'user' : m.role === 'system' ? 'narrator' : 'character';
             const name = (m.name || role).replace(/"/g, "'");
-            const body = mapBody(content);
-            group.push(`<msg id="${i + 1}" speaker="${name}" role="${role}" target="${selected ? 'yes' : 'no'}">\n${excerpt ? `<part>\n${body}\n</part>` : body}\n</msg>`);
+            group.push(`<msg id="${i + 1}" speaker="${name}" role="${role}" target="${selected ? 'yes' : 'no'}">\n${body}\n</msg>`);
         }
-        flush();
-    }
-    lines.push('');
-    lines.push(part
-        ? `指定の出力形式（修正箇所ごとの <edit>…</edit>、最後に <done/>）で、メッセージ #${partNum} の <part> の範囲の修正箇所だけを出力してください。`
-        : `指定の出力形式（修正箇所ごとの <edit>…</edit>、最後に <done/>）で、メッセージ番号 ${nums.join(', ')} の修正箇所だけを出力してください。`);
+    });
+    flush();
 
     const prompt = lines.join('\n');
     const taskText = `${systemPrompt}\n\n---\n\n${prompt}`;
@@ -332,7 +301,7 @@ function commonSuffixLength(a, b) {
  * @param {number} p.budget
  * @returns {{batches: string[][], parts: Array<object|null>, chars: number}} the batches from batchIndex on
  */
-export function replanRemaining({ batches, parts, batchIndex, hasEdits, head, draft, budget, sent = null }) {
+export function replanRemaining({ batches, parts, batchIndex, hasEdits, head, draft, budget, sent = null, completedIds = new Set() }) {
     const segs = [];
     const len = (id) => (head[id] ?? '').length;
     const done = (id, start, end) => {
@@ -348,12 +317,12 @@ export function replanRemaining({ batches, parts, batchIndex, hasEdits, head, dr
     const piece = parts?.[batchIndex] ?? null;
     if (piece) {
         const start = hasEdits ? done(piece.id, piece.start, piece.end) : piece.start;
-        if (start < piece.end) segs.push({ id: piece.id, start, end: piece.end });
+        if (!completedIds.has(piece.id) && start < piece.end) segs.push({ id: piece.id, start, end: piece.end });
     } else {
         let last = -1;
-        if (hasEdits) cur.forEach((id, i) => { if ((draft[id] ?? '') !== (head[id] ?? '')) last = i; });
+        if (hasEdits && !completedIds.size) cur.forEach((id, i) => { if ((draft[id] ?? '') !== (head[id] ?? '')) last = i; });
         cur.forEach((id, i) => {
-            if (i < last) return;
+            if (completedIds.has(id) || i < last) return;
             if (i === last) {
                 const start = done(id, 0, len(id));
                 if (start < len(id)) segs.push({ id, start, end: len(id) });
@@ -418,17 +387,11 @@ export function replanRemaining({ batches, parts, batchIndex, hasEdits, head, dr
     return out;
 }
 
-/**
- * Messages appended to a request to resume an interrupted reply: the edits
- * already received (as the AI's own turn) and a short request to go on. The
- * last message stays a user message, as some backends require.
- * @param {string} doneText edit blocks already received (canonical format)
- */
-export function continuationMessages(doneText) {
-    return [
-        { role: 'assistant', content: doneText },
-        { role: 'user', content: '出力が途中で途切れました。上の続きから、同じ形式で残りの修正だけを出力してください。すでに出力した <edit> は繰り返さないでください。すべて出力し終えたら最後に <done/> と書いてください。' },
-    ];
+/** Resume a stopped response by ID only; never quote source or previous output. */
+export function continuationMessages(completedNumbers) {
+    if (!completedNumbers.length) return [];
+    const labels = completedNumbers.map(n => `#${n}`).join('、');
+    return [{ role: 'user', content: `${labels} の指定範囲は完成済みです。その番号は出力せず、残りの番号について、各指定範囲の先頭から同じ形式で場面を書き上げてください。残りがなければ <done/> だけを返してください。` }];
 }
 
 /** Rough token estimate good enough for warnings (CJK ≈ 1 token / char). */

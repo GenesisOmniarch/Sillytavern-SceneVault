@@ -6,7 +6,7 @@
 import { h, icon, button, iconButton, toggleSwitch, segmented, toast, confirmDialog, openDialog, openPopover, closePopover, openMenu, checkControl } from './dom.js';
 import { computeHunks, revertHunk } from '../diff.js';
 import { buildPrompt, planBatches, replanRemaining, callModel, makeRefinementBridge, reasoningPayload, presetReasoningEffort, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, continuationMessages, toolDeliveryMark, profileUsesChatCompletion, GenerationCancelled } from '../ai.js';
-import { EditApplier, EditStream, explainNoEdits, parseEdits, serializeEdits } from '../edits.js';
+import { EditApplier, EditStream, explainNoEdits, parseEdits } from '../edits.js';
 import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
 import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData, describeRoute, listProfiles, CONNECTION_CURRENT, PRESET_CURRENT } from '../connection.js';
 import { formatDate, formatRelative, truncate, debounce } from '../util.js';
@@ -1426,7 +1426,7 @@ export class EditorView {
         const ids = this.session.ids;
         const targetIds = (v.target?.messageIds ?? ids).filter((id) => ids.includes(id));
         const edits = v.resume?.edits ?? (v.changes ?? []).map((c) => ({ num: ids.indexOf(c.messageId) + 1, before: c.before, after: c.after, reason: c.reason ?? '' }));
-        const keep = v.resume?.batches?.length > 1 && v.resume.batches.flat().every((id) => ids.includes(id));
+        const keep = (v.resume?.batches?.length > 1 || Boolean(v.resume?.parts?.[0])) && v.resume.batches.flat().every((id) => ids.includes(id));
         const run = this.newRun({ targetIds, method: v.method ?? 'auto', instruction: v.instruction ?? '', batches: keep ? v.resume.batches : [targetIds], parts: keep ? v.resume.parts ?? null : null });
         if (keep) run.batchIndex = Math.min(v.resume.batchIndex ?? 0, run.batches.length - 1);
         if (keep) run.partBase = v.resume.partBase ?? null;
@@ -1597,7 +1597,7 @@ export class EditorView {
      * @returns {{overlay: Record<string,string>|null, focus: string|null, count: number}}
      */
     previewEdits(applier, text) {
-        const copy = new EditApplier({ scene: this.scene, rawTexts: applier.rawTexts, sentTexts: applier.sentTexts, targetIds: [...applier.target] });
+        const copy = new EditApplier({ scene: this.scene, rawTexts: applier.rawTexts, sentTexts: applier.sentTexts, targetIds: [...applier.target], ranges: applier.ranges, outputRegex: applier.outputRegex });
         for (const e of applier.received) copy.add(e);
         const es = new EditStream(copy);
         const changed = es.feed(text);
@@ -1740,20 +1740,20 @@ export class EditorView {
                 // One request; on a cut-off reply (length limit, dropped connection) the
                 // continuation is requested automatically as long as each reply brings new edits.
                 const requestOnce = async (cont) => {
-                    if (cont > 0) {
+                    if (cont > 0 || applier.completed.size) {
                         // An automatic continuation is built again from the current settings
                         // (preset edits made meanwhile are used); the received edits stay as they are.
                         try {
-                            const fresh = await this.buildRequest({ targetIds: ids, instruction: run.instruction, baseTexts: applier.rawTexts, method: run.method, part: req.part });
+                            const fresh = await this.buildRequest({ targetIds: ids, instruction: run.instruction, baseTexts: applier.rawTexts, method: run.method, part: req.part, completedTexts: this.completedContext(applier, req.part) });
                             for (const k of ['messages', 'prepareRefinement', 'profileId', 'stream', 'presetData', 'livePreset', 'presetLive', 'responseLength', 'presetName', 'extraPayload', 'reasoningEffort', 'presetEffort', 'source', 'toolDelivery']) req[k] = fresh[k];
                             this.currentProfileId = req.profileId;
                         } catch (err) {
                             console.warn('[SceneVault] could not rebuild the request; the previous one is used', err);
                         }
                     }
-                    // A resumed request repeats the same prompt, then the edits already received.
+                    // A resumed request keeps completed passages once, in history, and lists their numbers.
                     const prior = run.received.length;
-                    const messages = prior ? [...req.messages, ...continuationMessages(serializeEdits(run.received))] : req.messages;
+                    const messages = [...req.messages, ...continuationMessages([...applier.completed])];
                     this.lastRequest = { ...req, messages };
                     // Edits replayed from an earlier attempt (regex output may differ slightly).
                     for (const id of applier.changedIds()) this.session.setDraftText(id, applier.build(id).text);
@@ -1878,11 +1878,14 @@ export class EditorView {
                     if (es.count === 0 && !es.done) {
                         // A model that ignored the format and rewrote whole messages.
                         const parsed = parseResponse(raw);
-                        if (parsed.revised.size) {
+                        if (parsed.revised.size && !req.part && !prior) {
                             legacy = applyResult({ scene: this.scene, baseTexts: applier.rawTexts, promptTexts: req.promptTexts, targetIds: ids, parsed });
                         } else if (!prior && !es.partial) {
                             throw Object.assign(new Error(`AIの応答を解釈できませんでした。${explainNoEdits(raw)}`), { raw });
                         }
+                    }
+                    if (!legacy && es.done && applier.received.some(e => e.range) && applier.completed.size !== ids.length) {
+                        throw Object.assign(new Error('指定された場面の一部が完成していません。'), { raw, incomplete: true });
                     }
                     if (!legacy && !es.done) {
                         throw Object.assign(new Error(es.partial
@@ -1894,12 +1897,12 @@ export class EditorView {
                 let legacy = null;
                 let stuck = 0;
                 for (let cont = 0; ; cont++) {
-                    const before = applier.received.length;
+                    const before = applier.completed.size + applier.accepted.length;
                     try {
                         legacy = await requestOnce(cont);
                         break;
                     } catch (err) {
-                        const gained = applier.received.length > before;
+                        const gained = applier.completed.size + applier.accepted.length > before;
                         stuck = gained ? 0 : stuck + 1;
                         const cut = !(err instanceof GenerationCancelled) && !/検証エラー|履歴が変更/.test(err.message)
                             && (err.incomplete || err.name === 'StreamStalledError' || (stats?.chunks ?? 0) > 0
@@ -2286,6 +2289,7 @@ export class EditorView {
             batches: run.batches, parts: run.parts ?? null, batchIndex: run.batchIndex,
             hasEdits: (run.received?.length ?? 0) > 0, head, draft: this.session.draft, budget: this.batchBudget(),
             sent: await this.sentTexts(head),
+            completedIds: new Set(run.received.filter(e => e.range && e.regexed).map(e => this.scene.messages[e.num - 1]?.id).filter(Boolean)),
         });
     }
 
@@ -2313,7 +2317,15 @@ export class EditorView {
     /**
      * Builds the request exactly as it will be sent (also used by the preview).
      */
-    async buildRequest({ targetIds, instruction, baseTexts, method = this.state.method, part = null }) {
+    completedContext(applier, part) {
+        if (part) return null; // The current part's original coordinates must remain fixed.
+        return Object.fromEntries([...applier.completed].map(n => {
+            const id = this.scene.messages[n - 1].id;
+            return [id, applier.build(id).text];
+        }));
+    }
+
+    async buildRequest({ targetIds, instruction, baseTexts, method = this.state.method, part = null, completedTexts = null }) {
         // Messages go through SillyTavern's regex scripts exactly as in a normal chat prompt.
         const regex = this.settings.applyRegex === false
             ? { texts: baseTexts, changedIds: [], available: false }
@@ -2326,8 +2338,14 @@ export class EditorView {
             const range = mapRawRange(raw, sent, part.start, part.end);
             sentPart = { ...part, sent: range, text: sent.slice(range[0], range[1]) };
         }
+        const completed = completedTexts && Object.keys(completedTexts).length
+            ? (this.settings.applyRegex === false ? completedTexts
+                : (await regexPromptTexts(this.scene, { ...baseTexts, ...completedTexts })).texts)
+            : null;
+        const viewTexts = { ...regex.texts };
+        if (completed) for (const id of Object.keys(completedTexts)) viewTexts[id] = completed[id];
         const input = {
-            scene: this.scene, texts: { ...regex.texts }, targetIds, method, instruction, part: sentPart,
+            scene: this.scene, texts: viewTexts, targetIds, method, instruction, part: sentPart,
             settings: { systemPrompt: this.settings.systemPrompt, autoGuide: this.settings.autoGuide },
             format: this.settings.sceneFormat || 'history',
         };
@@ -2376,7 +2394,13 @@ export class EditorView {
                 // What "resume" would send.
                 batches = run.batches;
                 req = await this.buildBatchRequest(run, run.batchIndex);
-                if (run.received.length) req.messages = [...req.messages, ...continuationMessages(serializeEdits(run.received))];
+                const completedTexts = this.completedContext(req.applier, req.part);
+                if (completedTexts && Object.keys(completedTexts).length) {
+                    const fresh = await this.buildRequest({ targetIds: req.ids, instruction: run.instruction,
+                        baseTexts: req.applier.rawTexts, method: run.method, part: req.part, completedTexts });
+                    req.messages = fresh.messages;
+                }
+                req.messages = [...req.messages, ...continuationMessages([...req.applier.completed])];
             } else {
                 const targetIds = this.targetIds();
                 const baseTexts = { ...this.session.draft };

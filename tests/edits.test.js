@@ -233,3 +233,43 @@ test('the text the AI writes goes through the output regex; the rest of the mess
     assert.equal(ap.add({ num: 1, before: '彼女は…笑った。', after: '彼女は……笑った。', reason: '' }).ok, false);
     assert.equal(ap.texts().texts.a, '彼は…そう言った。\n彼女は…笑った。');
 });
+
+const passage = (num, after) => `<edit id="${num}" scope="range"><after>${after}</after><reason>場面の流れ</reason></edit>`;
+
+test('a generated passage targets the exact numbered range even in repeated text', () => {
+    const base = { a: '同じ台詞', b: '同じ台詞'.repeat(220) + '前置き\n同じ台詞\n後続', c: '同じ台詞' };
+    const start = base.b.lastIndexOf('同じ台詞');
+    const applier = new EditApplier({ scene, rawTexts: base, targetIds: ['b'], ranges: { b: [start, start + '同じ台詞\n'.length] } });
+    const stream = new EditStream(applier);
+    assert.deepEqual(stream.feed(passage(1, '対象外') + passage('2-1', '不正') + passage(2, '新しい台詞') + '<done/>'), ['b']);
+    assert.equal(applier.texts().texts.b, base.b.slice(0, start) + '新しい台詞\n後続');
+    assert.equal(applier.texts().texts.a, base.a);
+    assert.equal(applier.texts().texts.c, base.c);
+    assert.deepEqual([...applier.completed], [2]);
+    assert.equal(applier.add(parseEdits(passage(2, '別の本文')).edits[0]).repeated, true);
+});
+
+test('an unclosed range block is not applied and cannot signal done', () => {
+    const a = new EditApplier({ scene, rawTexts: texts, targetIds: ['b'] });
+    const stream = new EditStream(a);
+    const cutoff = '<edit id="2" scope="range"><after>途中まで';
+    stream.feed(cutoff);
+    assert.equal(stream.tentative().text, '途中まで');
+    stream.feed(cutoff + '</after><done/>', { final: true });
+    assert.equal(stream.done, false);
+    assert.equal(stream.partial, true);
+    assert.equal(a.build('b').text, texts.b);
+});
+
+test('unchanged passages are complete, and completed passages replay without rerunning output regex', () => {
+    const opts = { scene, rawTexts: texts, targetIds: ['b', 'c'], outputRegex: (_, t) => t.startsWith('第') ? t + '。' : t };
+    const a = new EditApplier(opts);
+    const stream = new EditStream(a);
+    stream.feed(passage(2, '第一幕') + passage(3, texts.c) + '<done/>');
+    assert.deepEqual([...a.completed], [2, 3]);
+    const replay = new EditApplier(opts);
+    for (const e of a.received) replay.add({ ...e, carried: true });
+    assert.deepEqual([...replay.completed], [2, 3]);
+    assert.equal(replay.build('b').text, '第一幕。');
+    assert.equal(replay.build('c').text, texts.c);
+});

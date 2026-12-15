@@ -20,7 +20,7 @@ test('prompt marks targets and includes instruction', () => {
     assert.doesNotMatch(p.taskText, /花子は笑った/);
     assert.match(p.prompt, /もっと詩的に/);
     assert.match(p.prompt, /メッセージ番号 2 のみ/);
-    assert.match(p.systemPrompt, /<edit>/);
+    assert.match(p.systemPrompt, /<edit id="番号" scope="range">/);
     assert.doesNotMatch(p.systemPrompt, /<revised/);
 });
 
@@ -188,15 +188,22 @@ test('sizes are those of the text as sent: what the regex removes does not count
     assert.equal(left.chars, body.length + 100);
 });
 
-test('the prompt for a piece names the piece and quotes it', async () => {
-    const { buildPrompt } = await import('../src/ai.js');
-    const scene = { title: 'T', messages: [{ id: 'a', name: 'A', role: 'user' }, { id: 'b', name: 'B', role: 'assistant' }] };
+test('a split prompt points into history from its start boundary without quoting any scene text', () => {
+    const scene = { messages: [{ id: 'a', name: 'A', role: 'user' }, { id: 'b', name: 'B', role: 'assistant' }] };
     const texts = { a: 'こんにちは。', b: '一行目。\n二行目。\n三行目。' };
-    const { prompt, history } = buildPrompt({ scene, texts, targetIds: ['b'], method: 'auto', instruction: '', part: { id: 'b', index: 1, count: 3, sent: [5, 10], text: '二行目。\n' } });
-    assert.match(prompt, /メッセージ #2 は長いため3回に分けて推敲します。今回は 2\/3 番目/);
-    assert.match(history.find(m => m.role === 'assistant').content, /<part>\n二行目。\n\n<\/part>/);
-    assert.doesNotMatch(prompt, /二行目。/);
-    assert.match(prompt, /#2 の <part> の範囲の修正箇所だけ/);
+    const part = { id: 'b', index: 1, count: 3, sent: [5, 10], text: '二行目。\n' };
+    const options = { scene, texts, targetIds: ['b'], method: 'auto', instruction: '', part };
+    const { taskText, history } = buildPrompt(options);
+    assert.match(taskText, /メッセージ #2.*2\/3/);
+    assert.match(taskText, /指定範囲の先頭にあたるところから/);
+    assert.doesNotMatch(taskText, /一行目|二行目|三行目|<part>|推敲|校正|書き直|抜き出/);
+    const marks = taskText.match(/<scene boundary="SV-[^"]+"\/>/g);
+    assert.equal(marks.length, 2);
+    assert.ok(history[1].content.includes('一行目。\n' + marks[0] + part.text + marks[1] + '三行目。'));
+    assert.throws(() => buildPrompt({ ...options, part: { ...part, sent: [0, 5] } }), /検証エラー/);
+    const colliding = buildPrompt({ ...options, texts: { ...texts, a: marks[0] } });
+    assert.ok(!colliding.taskText.includes(marks[0]));
+    assert.deepEqual(buildPrompt(options), { ...buildPrompt(options), taskText, history });
 });
 
 test('preset reasoning effort: SillyTavern values → endpoint values; only Custom gets it from SceneVault', async () => {

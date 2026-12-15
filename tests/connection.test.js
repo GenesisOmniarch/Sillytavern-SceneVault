@@ -55,7 +55,7 @@ test('the task takes the chat history slot; taskLast puts it last', () => {
     assert.deepEqual(std.map((m) => m.role), ['system', 'assistant', 'system', 'user', 'system', 'assistant']);
     const hist = assembleMessages({ preset: p, history: [{ role: 'user', content: 'U' }, { role: 'assistant', content: 'A' }], taskText });
     assert.deepEqual(hist.map((m) => m.content.slice(0, 4)), ['MAIN', 'U', 'A', 'IN C', taskText.slice(0, 4), 'POST', 'ASSI']);
-    assert.match(std[3].content, /<edit>/);
+    assert.match(std[3].content, /<edit id="番号" scope="range">/);
     assert.match(std[1].content, /<msg id="1"/);
     assert.doesNotMatch(std[3].content, /<msg id="1"/);
     const last = assembleMessages({ preset: p, history, taskText, layout: LAYOUT_TASK_LAST });
@@ -100,16 +100,17 @@ test('selected user text is assistant in both formats; its source speaker and no
     }
 });
 
-test('long user messages split by source coordinates: only the selected slice is assistant', () => {
+test('a selected long message stays one assistant history message in both formats', () => {
     const scene = { title: '対象の中央節', messages: [{ id: 'm', role: 'user', name: '観察者' }] };
     const texts = { m: '直前の文。対象の中央節。直後の文。' };
     const part = { id: 'm', index: 1, count: 3, sent: [5, 12], text: texts.m.slice(5, 12) };
     for (const format of ['history','single']) {
         const p = buildPrompt({ scene, texts, targetIds: ['m'], method: 'auto', instruction: '', format, part });
-        assert.deepEqual(p.history.map(x => x.role), ['user','assistant','user']);
+        assert.deepEqual(p.history.map(x => x.role), ['assistant']);
+        const wire = assembleMessages({ history: p.history, taskText: p.taskText });
+        assert.equal(wire.map(x => x.content).join('').split(part.text).length - 1, 1);
         assert.ok(p.history[0].content.includes(texts.m.slice(0, 5)));
-        assert.ok(p.history[2].content.includes(texts.m.slice(12)));
-        assert.equal(p.history[1].content.split('<part>')[1].split('</part>')[0], '\n' + part.text + '\n');
-        assert.ok(!p.taskText.includes(part.text));
+        assert.ok(p.history[0].content.includes(texts.m.slice(12)));
+        assert.doesNotMatch(p.taskText, /<part>|対象の中央節/);
     }
 });
