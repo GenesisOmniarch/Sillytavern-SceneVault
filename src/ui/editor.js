@@ -5,7 +5,7 @@
 
 import { h, icon, button, iconButton, toggleSwitch, segmented, toast, confirmDialog, openDialog, openPopover, closePopover, openMenu, checkControl } from './dom.js';
 import { computeHunks, revertHunk } from '../diff.js';
-import { buildPrompt, planBatches, replanRemaining, callModel, reasoningPayload, presetReasoningEffort, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, continuationMessages, toolDeliveryMark, profileUsesChatCompletion, GenerationCancelled } from '../ai.js';
+import { buildPrompt, planBatches, replanRemaining, callModel, makeRefinementBridge, reasoningPayload, presetReasoningEffort, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, continuationMessages, toolDeliveryMark, profileUsesChatCompletion, GenerationCancelled } from '../ai.js';
 import { EditApplier, EditStream, explainNoEdits, parseEdits, serializeEdits } from '../edits.js';
 import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
 import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData, describeRoute, listProfiles, CONNECTION_CURRENT, PRESET_CURRENT } from '../connection.js';
@@ -1730,8 +1730,8 @@ export class EditorView {
                         // An automatic continuation is built again from the current settings
                         // (preset edits made meanwhile are used); the received edits stay as they are.
                         try {
-                            const fresh = await this.buildRequest({ targetIds: ids, instruction: run.instruction, baseTexts: applier.rawTexts, method: run.method });
-                            for (const k of ['messages', 'profileId', 'stream', 'presetData', 'livePreset', 'presetLive', 'responseLength', 'presetName', 'extraPayload', 'reasoningEffort', 'presetEffort', 'source', 'toolDelivery']) req[k] = fresh[k];
+                            const fresh = await this.buildRequest({ targetIds: ids, instruction: run.instruction, baseTexts: applier.rawTexts, method: run.method, part: req.part });
+                            for (const k of ['messages', 'prepareRefinement', 'profileId', 'stream', 'presetData', 'livePreset', 'presetLive', 'responseLength', 'presetName', 'extraPayload', 'reasoningEffort', 'presetEffort', 'source', 'toolDelivery']) req[k] = fresh[k];
                             this.currentProfileId = req.profileId;
                         } catch (err) {
                             console.warn('[SceneVault] could not rebuild the request; the previous one is used', err);
@@ -1819,7 +1819,7 @@ export class EditorView {
                                 messages, responseLength: req.responseLength, signal: this.abort.signal, profileId: req.profileId,
                                 stream: req.stream, presetData: req.presetData, livePreset: req.livePreset, extraPayload: req.extraPayload,
                                 notifyExtensions: Boolean(this.settings.notifyExtensions),
-                                onProgress: sync,
+                                onProgress: sync, prepareRefinement: req.prepareRefinement,
                                 stallMs: this.stallMs(),
                             });
                             this.logRequest(run, true, null, { out: String(raw ?? '').length, reasoning: stats.reasoning ?? 0 });
@@ -2310,11 +2310,13 @@ export class EditorView {
             const range = mapRawRange(raw, sent, part.start, part.end);
             sentPart = { ...part, sent: range, text: sent.slice(range[0], range[1]) };
         }
-        const { taskText, history } = buildPrompt({
-            scene: this.scene, texts: regex.texts, targetIds, method, instruction, part: sentPart,
+        const input = {
+            scene: this.scene, texts: { ...regex.texts }, targetIds, method, instruction, part: sentPart,
             settings: { systemPrompt: this.settings.systemPrompt, autoGuide: this.settings.autoGuide },
             format: this.settings.sceneFormat || 'history',
-        });
+        };
+        const bodies = [];
+        const { taskText, history } = buildPrompt({ ...input, mapBody: text => { bodies.push(text); return text; } });
         const responseLength = pickResponseLength(Number(this.settings.responseLength) || 0);
         const profileId = this.activeProfileId();
         const ctx = globalThis.SillyTavern.getContext();
@@ -2323,7 +2325,15 @@ export class EditorView {
         const preset = usesChatCompletion ? resolvePreset(this.settings.preset, profileId) : null;
         const markers = preset ? await gatherMarkerData(this.scene) : null;
         const layout = this.settings.promptLayout || 'standard';
-        const messages = assembleMessages({ preset: presetPromptMessages(preset?.data, markers), history, taskText, layout });
+        const presetMessages = presetPromptMessages(preset?.data, markers);
+        const messages = assembleMessages({ preset: presetMessages, history, taskText, layout });
+        const prepareRefinement = makeRefinementBridge({
+            bodies, messages,
+            compose: mapBody => {
+                const encoded = buildPrompt({ ...input, mapBody });
+                return assembleMessages({ preset: presetMessages, history: encoded.history, taskText: encoded.taskText, layout });
+            },
+        });
         const streamSetting = this.settings.stream || 'auto';
         const stream = usesChatCompletion && (streamSetting === 'on' || (streamSetting === 'auto' && streamingDefault()));
         // A named preset (not the live one) contributes its sampling settings too.
@@ -2337,7 +2347,7 @@ export class EditorView {
         const extraPayload = await reasoningPayload(effort, { source, includeBody });
         // Reply through the tool-delivery extension's write_reply (Chat Completion only).
         const toolDelivery = usesChatCompletion && Boolean(toolDeliveryMark());
-        return { part: sentPart, messages, profileId, stream, presetData, responseLength, presetName: preset?.name ?? null, toolDelivery, promptTexts: regex.texts, regexChanged: regex.changedIds.length, extraPayload, reasoningEffort: effort, presetEffort, source, presetLive: Boolean(preset?.live), livePreset: Boolean(preset?.live) && (!profileId || source === ctx.chatCompletionSettings?.chat_completion_source) };
+        return { part: sentPart, messages, prepareRefinement, profileId, stream, presetData, responseLength, presetName: preset?.name ?? null, toolDelivery, promptTexts: regex.texts, regexChanged: regex.changedIds.length, extraPayload, reasoningEffort: effort, presetEffort, source, presetLive: Boolean(preset?.live), livePreset: Boolean(preset?.live) && (!profileId || source === ctx.chatCompletionSettings?.chat_completion_source) };
     }
 
     /** Shows the messages that would be sent for the current settings. */

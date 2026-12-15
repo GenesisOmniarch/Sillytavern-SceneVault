@@ -68,7 +68,7 @@ export function historyHeading(index, m) {
  * @param {'history'|'single'} [p.format]
  * @returns {{systemPrompt: string, prompt: string, taskText: string, history: Array<{role:string,content:string}>}}
  */
-export function buildPrompt({ scene, texts, targetIds, method, instruction, settings = {}, format = SCENE_FORMAT_SINGLE, part = null }) {
+export function buildPrompt({ scene, texts, targetIds, method, instruction, settings = {}, format = SCENE_FORMAT_SINGLE, part = null, mapBody = text => text }) {
     const target = new Set(targetIds);
     const total = scene.messages.length;
     const isAll = targetIds.length === total;
@@ -100,7 +100,7 @@ export function buildPrompt({ scene, texts, targetIds, method, instruction, sett
     if (part) {
         lines.push(`メッセージ #${partNum} は長いため${part.count}回に分けて推敲します。今回は ${part.index + 1}/${part.count} 番目の部分として、次の <part> の範囲だけを推敲してください。`);
         lines.push('<part>');
-        lines.push(part.text);
+        lines.push(mapBody(part.text));
         lines.push('</part>');
         lines.push(`この範囲の外（メッセージ #${partNum} の他の部分、ほかのメッセージ）は前後の文脈として参照するだけで、変更も出力もしないでください。`);
     } else if (isAll) {
@@ -113,7 +113,7 @@ export function buildPrompt({ scene, texts, targetIds, method, instruction, sett
     const history = [];
     if (asHistory) {
         scene.messages.forEach((m, i) => {
-            history.push({ role: historyRole(m), content: `${historyHeading(i, m)}\n${texts[m.id] ?? ''}` });
+            history.push({ role: historyRole(m), content: `${historyHeading(i, m)}\n${mapBody(texts[m.id] ?? '')}` });
         });
     } else {
         lines.push('');
@@ -123,7 +123,7 @@ export function buildPrompt({ scene, texts, targetIds, method, instruction, sett
             const role = m.role === 'user' ? 'user' : m.role === 'system' ? 'narrator' : 'character';
             const name = (m.name || role).replace(/"/g, '\'');
             lines.push(`<msg id="${i + 1}" speaker="${name}" role="${role}" target="${target.has(m.id) ? 'yes' : 'no'}">`);
-            lines.push(texts[m.id] ?? '');
+            lines.push(mapBody(texts[m.id] ?? ''));
             lines.push('</msg>');
         });
         lines.push('</scene>');
@@ -515,8 +515,8 @@ export function toolDeliveryRetryNote(retry) {
  * Not used for a stream read by tool-delivery: write_reply's text can come
  * in one piece at the end (Gemini), after a long silence.
  */
-async function readStream(result, signal, onProgress, stallMs = 0, marked = false) {
-    if (typeof result !== 'function') return readJson(result, marked);
+async function readStream(result, signal, onProgress, stallMs = 0, marked = false, restore = text => text) {
+    if (typeof result !== 'function') return readJson(result, marked, restore);
     let text = '';
     let chunks = 0;
     let reasoning = '';
@@ -543,10 +543,13 @@ async function readStream(result, signal, onProgress, stallMs = 0, marked = fals
         if (chunk?.toolDelivery && typeof chunk.toolDelivery === 'object') delivery = chunk.toolDelivery;
         text = typeof chunk === 'string' ? chunk : chunk?.text ?? text;
         if (typeof chunk?.state?.reasoning === 'string') reasoning = chunk.state.reasoning;
-        onProgress?.(text, { reasoning: reasoning.length, reasoningText: reasoning });
+        onProgress?.(restore(text, { partial: true }), {
+            reasoning: reasoning.length, reasoningText: restore(reasoning, { partial: true }),
+        });
     }
+    text = restore(text);
     // Some proxies stream the whole answer in the reasoning field.
-    if (!text.trim() && /<(edit|revised)\b|<done\s*\/?>/i.test(reasoning)) return reasoning;
+    if (!text.trim() && /<(edit|revised)\b|<done\s*\/?>/i.test(reasoning)) return restore(reasoning);
     if (!text.trim()) {
         const why = toolDeliveryEmptyReason(delivery);
         if (why) throw new EmptyResponseError(why, '');
@@ -577,9 +580,9 @@ export class EmptyResponseError extends Error {
  * explains empty replies (finish reason, block reason) instead of failing
  * silently.
  */
-function readJson(data, marked = false) {
-    if (typeof data === 'string') return data;
-    if (data && typeof data === 'object' && !('choices' in data) && typeof data.content === 'string' && !data.candidates) return data.content; // already extracted
+function readJson(data, marked = false, restore = text => text) {
+    if (typeof data === 'string') return restore(data);
+    if (data && typeof data === 'object' && !('choices' in data) && typeof data.content === 'string' && !data.candidates) return restore(data.content); // already extracted
     const ctx = globalThis.SillyTavern?.getContext?.();
     let text = '';
     try {
@@ -587,12 +590,12 @@ function readJson(data, marked = false) {
     } catch {
         text = '';
     }
-    text = typeof text === 'string' ? text : '';
+    text = typeof text === 'string' ? restore(text) : '';
     const choice = data?.choices?.[0] ?? {};
     const reasoning = String(choice.message?.reasoning_content ?? choice.message?.reasoning ?? '');
     if (text.trim()) return text;
     // Some proxies put everything into the reasoning field.
-    if (/<(revised|edit)\b/i.test(reasoning)) return reasoning;
+    if (/<(revised|edit)\b/i.test(reasoning)) return restore(reasoning);
     const delivered = toolDeliveryEmptyReason(data?.tool_delivery);
     if (delivered) throw new EmptyResponseError(delivered, (() => {
         try {
@@ -746,6 +749,39 @@ export function streamingDefault() {
     }
 }
 
+// Rebuild only known scene-body positions on a wire copy, preserving
+// preset messages, extension-added metadata and appended continuation edits.
+export function makeRefinementBridge({ bodies, messages, compose }) {
+    // SETTINGS_READY listeners can mutate a request array in place.
+    const original = messages.map(({ role, content }) => ({ role, content }));
+    return (source, wire) => {
+        const api = globalThis.GeminiInputObfuscatorJA;
+        if (typeof api?.prepareSceneVault !== 'function' || !Array.isArray(wire)
+            || wire.length < original.length
+            || original.some((m, i) => m.role !== wire[i]?.role || m.content !== wire[i]?.content)) return null;
+        const prep = api.prepareSceneVault({ source, bodies, messages: wire });
+        if (!prep) return null;
+        let i = 0;
+        const next = compose(text => prep.bodies[i++] ?? text);
+        if (next.length !== original.length) return null;
+        return { restoreText: prep.restoreText, messages: wire.map((m, j) =>
+            j < next.length && next[j].content !== m.content ? { ...m, content: next[j].content } : m) };
+    };
+}
+
+function refinementProfileSource(ctx, service, profileId, overrides) {
+    try {
+        const profile = service.getSupportedProfiles?.()?.find(p => p.id === profileId);
+        const api = ctx.CONNECT_API_MAP?.[profile?.api];
+        if (api?.selected !== 'openai') return null;
+        return Object.hasOwn(overrides, 'chat_completion_source') ? overrides.chat_completion_source : api.source;
+    } catch {
+        // Optional integration must not stop a refinement if the profile API
+        // cannot tell us the final provider.
+        return null;
+    }
+}
+
 /**
  * Sends the refinement request.
  * - With a Connection Manager profile: through ConnectionManagerRequestService
@@ -764,7 +800,7 @@ export function streamingDefault() {
  * @param {(text: string, info: {reasoning: number}) => void} [p.onProgress]
  * @param {number} [p.stallMs]  stream: fail when no data arrives for this long
  */
-export async function callModel({ messages, responseLength, signal, profileId = null, stream = false, presetData = null, livePreset = false, notifyExtensions = false, onProgress, stallMs = 0, extraPayload = {} }) {
+export async function callModel({ messages, responseLength, signal, profileId = null, stream = false, presetData = null, livePreset = false, notifyExtensions = false, onProgress, stallMs = 0, extraPayload = {}, prepareRefinement }) {
     const ctx = globalThis.SillyTavern?.getContext?.();
     if (!ctx) throw new Error('SillyTavern のコンテキストが取得できません');
     const length = responseLength && responseLength > 0 ? responseLength : null;
@@ -782,8 +818,13 @@ export async function callModel({ messages, responseLength, signal, profileId = 
             // The profile's preset is open in SillyTavern: its current settings win over the saved file.
             const live = livePreset ? await livePresetPayload(ctx) : {};
             const delivery = profileUsesChatCompletion(profileId) ? toolDeliveryMark() : null;
-            const result = await svc.sendRequest(profileId, messages, length ?? undefined, { stream, signal, extractData: stream, includePreset: true }, { ...live, ...extraPayload, ...delivery });
-            return await readStream(result, signal, onProgress, stallMs, Boolean(delivery));
+            const extra = { ...live, ...extraPayload, ...delivery };
+            const compatible = !Object.hasOwn(extra, 'messages') && extra.json_schema == null
+                && (!extra.response_format?.type || extra.response_format.type === 'text');
+            const source = compatible && prepareRefinement ? refinementProfileSource(ctx, svc, profileId, extra) : null;
+            const prep = source ? prepareRefinement(source, messages) : null;
+            const result = await svc.sendRequest(profileId, prep?.messages ?? messages, length ?? undefined, { stream, signal, extractData: stream, includePreset: true }, extra);
+            return await readStream(result, signal, onProgress, stallMs, Boolean(delivery), prep?.restoreText);
         } catch (err) {
             throw wrap(err);
         }
@@ -798,7 +839,7 @@ export async function callModel({ messages, responseLength, signal, profileId = 
     if (ctx.mainApi === 'openai' && typeof ccs?.presetToGeneratePayload === 'function' && typeof ccs?.sendRequest === 'function' && typeof ctx.getChatCompletionModel === 'function') {
         try {
             const delivery = toolDeliveryMark();
-            const override = { ...extraPayload, ...delivery, messages, model: ctx.getChatCompletionModel(ctx.chatCompletionSettings), stream };
+            const override = { ...extraPayload, ...delivery, messages: messages.map(m => ({ ...m })), model: ctx.getChatCompletionModel(ctx.chatCompletionSettings), stream };
             if (length) override.max_tokens = length;
             const payload = await ccs.presetToGeneratePayload(samplingOnly(presetData), {}, override);
             const types = ctx.eventTypes ?? ctx.event_types;
@@ -806,8 +847,11 @@ export async function callModel({ messages, responseLength, signal, profileId = 
             // Off by default, since some extensions assume a chat generation is running.
             if (notifyExtensions && types?.CHAT_COMPLETION_SETTINGS_READY) await ctx.eventSource?.emit?.(types.CHAT_COMPLETION_SETTINGS_READY, payload);
             if (signal?.aborted) throw new GenerationCancelled();
-            const result = await ccs.sendRequest(payload, false, signal);
-            return await readStream(result, signal, onProgress, stallMs, Boolean(delivery));
+            const compatible = payload.json_schema == null && (!payload.response_format?.type || payload.response_format.type === 'text');
+            const prep = compatible && payload.chat_completion_source
+                ? prepareRefinement?.(payload.chat_completion_source, payload.messages) : null;
+            const result = await ccs.sendRequest(prep ? { ...payload, messages: prep.messages } : payload, false, signal);
+            return await readStream(result, signal, onProgress, stallMs, Boolean(delivery), prep?.restoreText);
         } catch (err) {
             throw wrap(err);
         }
