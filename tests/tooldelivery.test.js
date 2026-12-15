@@ -52,12 +52,12 @@ test('tool-delivery mark: only when the extension accepts requests', () => {
 test('tool-delivery mark is sent on the current Chat Completion connection', async () => {
     const sent = fakeSillyTavern();
     withTd(true);
-    const text = await callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal });
+    const text = await callModel({ messages: MESSAGES, signal: new AbortController().signal });
     assert.equal(text, 'reply');
     assert.deepEqual(sent.payload.tool_delivery, { caller: 'SceneVault' });
     assert.deepEqual(sent.payload.messages, MESSAGES);
     withTd(false);
-    await callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal });
+    await callModel({ messages: MESSAGES, signal: new AbortController().signal });
     assert.ok(!('tool_delivery' in sent.payload), 'no mark when tool-delivery is off');
     delete globalThis.ToolDelivery;
 });
@@ -65,10 +65,10 @@ test('tool-delivery mark is sent on the current Chat Completion connection', asy
 test('tool-delivery mark is sent through a Chat Completion profile, not a Text Completion one', async () => {
     withTd(true);
     let sent = fakeSillyTavern({ profileApi: 'openai' });
-    await callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, profileId: 'p1' });
+    await callModel({ messages: MESSAGES, signal: new AbortController().signal, profileId: 'p1' });
     assert.deepEqual(sent.profile.tool_delivery, { caller: 'SceneVault' });
     sent = fakeSillyTavern({ profileApi: 'koboldcpp' });
-    await callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, profileId: 'p1' });
+    await callModel({ messages: MESSAGES, signal: new AbortController().signal, profileId: 'p1' });
     assert.ok(!('tool_delivery' in sent.profile));
     delete globalThis.ToolDelivery;
 });
@@ -113,7 +113,7 @@ test('no stall check on a stream read by tool-delivery', async () => {
         { chunk: { text: '', state: { reasoning: 'thinking' }, toolDelivery: status } },
         { wait: 80, chunk: { text: 'whole reply', state: { reasoning: 'thinking' }, toolDelivery: done } },
     ]) });
-    const text = await callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, stream: true, stallMs: 20 });
+    const text = await callModel({ messages: MESSAGES, signal: new AbortController().signal, stream: true, stallMs: 20 });
     assert.equal(text, 'whole reply');
 });
 
@@ -123,7 +123,7 @@ test('the stall check still works without tool-delivery', async () => {
         { wait: 80, chunk: { text: 'ab', state: {} } },
     ]) });
     await assert.rejects(
-        callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, stream: true, stallMs: 20 }),
+        callModel({ messages: MESSAGES, signal: new AbortController().signal, stream: true, stallMs: 20 }),
         (err) => err instanceof StreamStalledError,
     );
 });
@@ -132,13 +132,13 @@ test('empty reply through tool-delivery: the real reason is shown', async () => 
     const cutOff = { delivered: false, kind: null, seen: true, forced: true };
     fakeSillyTavern({ reply: streamOf([{ chunk: { text: '', state: {}, toolDelivery: cutOff } }]) });
     await assert.rejects(
-        callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, stream: true }),
+        callModel({ messages: MESSAGES, signal: new AbortController().signal, stream: true }),
         (err) => err instanceof EmptyResponseError && /途中で途切れた/.test(err.message) && !/安全フィルター/.test(err.message),
     );
     // Non-streaming: the status comes on the response.
     fakeSillyTavern({ reply: () => ({ choices: [{ index: 0, message: { content: '' } }], tool_delivery: cutOff }) });
     await assert.rejects(
-        callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal }),
+        callModel({ messages: MESSAGES, signal: new AbortController().signal }),
         (err) => err instanceof EmptyResponseError && /途中で途切れた/.test(err.message),
     );
 });
@@ -158,7 +158,7 @@ test('an empty stream says what is known, and Tool Delivery\'s reason when it se
     withTd(true);
     globalThis.ToolDelivery.lastRequest = () => ({ id: 3, writeReply: false, reason: 'Prompt Post-Processing "strict" removes tool calls' });
     await assert.rejects(
-        callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, stream: true }),
+        callModel({ messages: MESSAGES, signal: new AbortController().signal, stream: true }),
         (err) => {
             assert.match(err.message, /データ受信 1回、推論 8文字、本文 0文字/);
             assert.match(err.message, /write_reply を付けずに送りました（Prompt Post-Processing "strict"/);
@@ -168,7 +168,7 @@ test('an empty stream says what is known, and Tool Delivery\'s reason when it se
     );
     globalThis.ToolDelivery.lastRequest = () => ({ id: 4, writeReply: true, reason: null });
     await assert.rejects(
-        callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, stream: true }),
+        callModel({ messages: MESSAGES, signal: new AbortController().signal, stream: true }),
         (err) => /終了理由（finish reason）が渡されない/.test(err.message) && !/可能性/.test(err.message),
     );
     delete globalThis.ToolDelivery;
@@ -186,7 +186,7 @@ test('Tool Delivery gave up: each attempt\'s real result is shown', async () => 
     const status = { delivered: false, kind: null, seen: false, forced: true, retry };
     fakeSillyTavern({ reply: streamOf([{ chunk: { text: '', state: {}, toolDelivery: status } }]) });
     await assert.rejects(
-        callModel({ messages: MESSAGES, responseLength: null, signal: new AbortController().signal, stream: true }),
+        callModel({ messages: MESSAGES, signal: new AbortController().signal, stream: true }),
         (err) => {
             assert.match(err.message, /Tool Delivery が3回送りましたが/);
             assert.match(err.message, /1回目: 終了理由 content_filter・出力 0・推論 4745トークン/);

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { presetPromptMessages, assembleMessages, LAYOUT_TASK_LAST } from '../src/connection.js';
-import { buildPrompt, pickResponseLength } from '../src/ai.js';
+import { buildPrompt } from '../src/ai.js';
 
 const preset = {
     prompts: [
@@ -63,11 +63,6 @@ test('the task takes the chat history slot; taskLast puts it last', () => {
     assert.equal(last.length, 6);
     assert.equal(assembleMessages({ taskText: 'T' }).length, 1);
     assert.equal(presetPromptMessages(null).before.length, 0);
-});
-
-test('response length is never capped by SceneVault', () => {
-    assert.equal(pickResponseLength(0), null);
-    assert.equal(pickResponseLength(65500), 65500);
 });
 
 test('history format: scene as chat turns with headings, task without scene body', () => {

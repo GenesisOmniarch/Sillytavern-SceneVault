@@ -4,6 +4,7 @@
  * association of AI-written reasons with programmatically detected changes.
  */
 
+import { errorChain, httpStatus } from './retry.js';
 import { normalizeForMatch } from './util.js';
 import { restoreRegexed, mapRawRange } from './regex.js';
 
@@ -406,16 +407,6 @@ export function estimateTokens(text) {
     return Math.ceil(cjk * 1.1 + rest / 3.6);
 }
 
-/**
- * Response length for a request: a positive setting is used as-is; 0 means
- * "follow SillyTavern / the preset" (no limit imposed by SceneVault).
- * @param {number} setting
- * @returns {number|null}
- */
-export function pickResponseLength(setting) {
-    return setting > 0 ? setting : null;
-}
-
 export class GenerationCancelled extends Error {
     constructor() {
         super('推敲を中断しました');
@@ -587,6 +578,11 @@ export class EmptyResponseError extends Error {
  */
 function readJson(data, marked = false, restore = text => text) {
     if (typeof data === 'string') return restore(data);
+    if (data?.error) {
+        const details = typeof data.error === 'string' ? { message: data.error } : data.error;
+        const status = httpStatus({ status: data.status, cause: { ...details, statusCode: details.statusCode ?? details.code } });
+        if (status) throw Object.assign(new Error(details.message || `HTTP ${status}`), { status });
+    }
     if (data && typeof data === 'object' && !('choices' in data) && typeof data.content === 'string' && !data.candidates) return restore(data.content); // already extracted
     const ctx = globalThis.SillyTavern?.getContext?.();
     let text = '';
@@ -646,23 +642,23 @@ const HTTP_HINTS = {
     503: '接続先が利用できません（混雑・メンテナンス中）',
     504: '接続先がタイムアウトしました',
     522: '接続先に接続できませんでした（Cloudflare 522）',
-    524: '接続先が約100秒以内に応答を始めなかったため、中継サーバー（Cloudflare）が接続を打ち切りました（524）',
+    524: '接続先または中継サーバーでタイムアウトしました。制限時間は接続先や設定によって異なります',
 };
 const STATUS_TEXT = { 'Bad Request': 400, Unauthorized: 401, Forbidden: 403, 'Not Found': 404, 'Request Timeout': 408, 'Payload Too Large': 413, 'Too Many Requests': 429, 'Internal Server Error': 500, 'Bad Gateway': 502, 'Service Unavailable': 503, 'Gateway Timeout': 504 };
 
 export function describeError(err) {
     const parts = [];
-    for (let e = err; e && parts.length < 4; e = e.cause) {
-        const m = e instanceof Error ? e.message : typeof e === 'object' ? JSON.stringify(e) : String(e);
+    for (const e of errorChain(err)) {
+        const m = typeof e === 'string' ? e : e?.message;
         if (m && !parts.includes(m) && m !== 'API request failed') parts.push(m);
     }
     let text = parts.join(': ') || 'AIへのリクエストに失敗しました';
-    if (/^(<none>|unknown|Unknown error occurred|Response not OK)$/i.test(text.trim()) || /A timeout occurred|Error code 524/i.test(text)) {
-        return /524|timeout/i.test(text)
-            ? `接続先がタイムアウトしました（${text.slice(0, 60)}）。`
-            : `接続先がエラーを返しましたが、内容がありませんでした（${text}）。接続先からの詳しいエラー内容は SillyTavern のサーバー画面（ターミナル）に表示されています。`;
+    const status = httpStatus(err) || STATUS_TEXT[text.trim()];
+    if (status === 524) return `HTTP 524 — ${HTTP_HINTS[524]}。接続先の詳細は SillyTavern のサーバーログを確認してください。`;
+    if (/A timeout occurred/i.test(text)) return '接続先または中継サーバーでタイムアウトしました。';
+    if (/^(<none>|unknown|Unknown error occurred|Response not OK)$/i.test(text.trim())) {
+        return `接続先がエラーを返しましたが、内容がありませんでした（${text}）。接続先からの詳しいエラー内容は SillyTavern のサーバー画面（ターミナル）に表示されています。`;
     }
-    const status = Number((text.match(/status (\d{3})/) || [])[1]) || STATUS_TEXT[text.trim()];
     if (status) {
         text = `HTTP ${status}${HTTP_HINTS[status] ? ` — ${HTTP_HINTS[status]}` : ''}（${text}）。接続先からの詳しいエラー内容は SillyTavern のサーバー画面（ターミナル）に表示されています。`;
     }
@@ -680,17 +676,17 @@ function samplingOnly(preset) {
 }
 
 /** Request fields built from SillyTavern's current (live) settings that a profile's saved preset would otherwise set. */
-const LIVE_PAYLOAD_KEYS = ['temperature', 'frequency_penalty', 'presence_penalty', 'top_p', 'top_k', 'top_a', 'min_p', 'repetition_penalty', 'seed', 'reasoning_effort', 'include_reasoning', 'verbosity', 'custom_include_body', 'custom_exclude_body', 'custom_include_headers'];
+const LIVE_PAYLOAD_KEYS = ['temperature', 'frequency_penalty', 'presence_penalty', 'top_p', 'top_k', 'top_a', 'min_p', 'repetition_penalty', 'seed', 'reasoning_effort', 'include_reasoning', 'verbosity', 'custom_include_body', 'custom_exclude_body', 'custom_include_headers', 'max_tokens', 'max_completion_tokens'];
 
 /**
  * The sampling part of the payload a normal chat would send now, from the
  * live settings (unsaved preset edits included).
  */
-async function livePresetPayload(ctx) {
+async function livePresetPayload(ctx, profileModel) {
     const ccs = ctx.ChatCompletionService;
     if (typeof ccs?.presetToGeneratePayload !== 'function') return {};
     try {
-        const model = typeof ctx.getChatCompletionModel === 'function' ? ctx.getChatCompletionModel(ctx.chatCompletionSettings) : undefined;
+        const model = profileModel || ctx.getChatCompletionModel?.(ctx.chatCompletionSettings);
         const p = await ccs.presetToGeneratePayload({}, {}, { messages: [], model });
         const out = {};
         for (const k of LIVE_PAYLOAD_KEYS) if (p?.[k] !== undefined) out[k] = p[k];
@@ -815,7 +811,6 @@ function refinementProfileSource(ctx, service, profileId, overrides) {
  * - Other APIs: generateRaw.
  * @param {object} p
  * @param {Array<{role:string,content:string}>} p.messages
- * @param {number|null} p.responseLength
  * @param {AbortSignal} p.signal
  * @param {string|null} [p.profileId]
  * @param {boolean} [p.stream]
@@ -823,10 +818,10 @@ function refinementProfileSource(ctx, service, profileId, overrides) {
  * @param {(text: string, info: {reasoning: number}) => void} [p.onProgress]
  * @param {number} [p.stallMs]  stream: fail when no data arrives for this long
  */
-export async function callModel({ messages, responseLength, signal, profileId = null, stream = false, presetData = null, livePreset = false, notifyExtensions = false, onProgress, stallMs = 0, extraPayload = {}, prepareRefinement, onRefinementStatus }) {
+export async function callModel({ messages, signal, profileId = null, stream = false, presetData = null, livePreset = false, notifyExtensions = false, onProgress, stallMs = 0, extraPayload = {}, prepareRefinement, onRefinementStatus }) {
     const ctx = globalThis.SillyTavern?.getContext?.();
     if (!ctx) throw new Error('SillyTavern のコンテキストが取得できません');
-    const length = responseLength && responseLength > 0 ? responseLength : null;
+    if (signal?.aborted) throw new GenerationCancelled();
     const wrap = (err) => {
         if (signal?.aborted || err?.name === 'AbortError') return new GenerationCancelled();
         if (err instanceof GenerationCancelled || err instanceof EmptyResponseError || err instanceof StreamStalledError) return err;
@@ -847,14 +842,15 @@ export async function callModel({ messages, responseLength, signal, profileId = 
         if (!svc?.sendRequest) throw new Error('接続プロファイルを使うには Connection Manager 拡張機能が必要です。');
         try {
             // The profile's preset is open in SillyTavern: its current settings win over the saved file.
-            const live = livePreset ? await livePresetPayload(ctx) : {};
+            const live = livePreset ? await livePresetPayload(ctx, svc.getProfile?.(profileId)?.model) : {};
             const delivery = profileUsesChatCompletion(profileId) ? toolDeliveryMark() : null;
             const extra = { ...live, ...extraPayload, ...delivery };
             const compatible = !Object.hasOwn(extra, 'messages') && extra.json_schema == null
                 && (!extra.response_format?.type || extra.response_format.type === 'text');
             const source = compatible && prepareRefinement ? refinementProfileSource(ctx, svc, profileId, extra) : null;
             const prep = prepare(source, messages, compatible, Boolean(delivery || extra.tools?.length));
-            const result = await svc.sendRequest(profileId, prep?.messages ?? messages, length ?? undefined, { stream, signal, extractData: stream, includePreset: true }, extra);
+            if (signal?.aborted) throw new GenerationCancelled();
+            const result = await svc.sendRequest(profileId, prep?.messages ?? messages, undefined, { stream, signal, extractData: stream, includePreset: true }, extra);
             return await readStream(result, signal, onProgress, stallMs, Boolean(delivery), prep?.restoreText);
         } catch (err) {
             throw wrap(err);
@@ -871,7 +867,6 @@ export async function callModel({ messages, responseLength, signal, profileId = 
         try {
             const delivery = toolDeliveryMark();
             const override = { ...extraPayload, ...delivery, messages: messages.map(m => ({ ...m })), model: ctx.getChatCompletionModel(ctx.chatCompletionSettings), stream };
-            if (length) override.max_tokens = length;
             const payload = await ccs.presetToGeneratePayload(samplingOnly(presetData), {}, override);
             const types = ctx.eventTypes ?? ctx.event_types;
             // Optional: let other extensions adjust the payload like for a normal chat.
@@ -891,10 +886,13 @@ export async function callModel({ messages, responseLength, signal, profileId = 
     if (typeof ctx.generateRaw !== 'function') throw new Error('SillyTavern の生成APIが見つかりません');
     if (prepareRefinement) onRefinementStatus?.({ code: 'route' });
     const fn = ctx.generateRaw;
-    const request = fn.length < 2
-        ? fn({ prompt: messages, systemPrompt: '', responseLength: length, trimNames: false })
-        // Old SillyTavern: positional signature, string prompt only.
-        : fn(messages.map((m) => m.content).join('\n\n'), null, false, false, '', length);
+    const request = Promise.resolve().then(() => {
+        if (signal?.aborted) throw new GenerationCancelled();
+        return fn.length < 2
+            ? fn({ prompt: messages, systemPrompt: '', trimNames: false })
+            // Old SillyTavern: positional signature, string prompt only.
+            : fn(messages.map((m) => m.content).join('\n\n'), null, false, false, '');
+    });
     let onAbort;
     const aborted = new Promise((_, reject) => {
         onAbort = () => reject(new GenerationCancelled());

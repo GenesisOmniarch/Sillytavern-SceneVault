@@ -5,17 +5,14 @@
 
 import { h, icon, button, iconButton, toggleSwitch, segmented, toast, confirmDialog, openDialog, openPopover, closePopover, openMenu, checkControl } from './dom.js';
 import { computeHunks, revertHunk } from '../diff.js';
-import { buildPrompt, planBatches, replanRemaining, callModel, makeRefinementBridge, reasoningPayload, presetReasoningEffort, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, pickResponseLength, continuationMessages, toolDeliveryMark, profileUsesChatCompletion, GenerationCancelled } from '../ai.js';
+import { buildPrompt, planBatches, replanRemaining, callModel, makeRefinementBridge, reasoningPayload, presetReasoningEffort, parseResponse, applyResult, findReasons, reasonCoverage, requestStop, routeIsAbortable, streamingDefault, continuationMessages, toolDeliveryMark, profileUsesChatCompletion, GenerationCancelled } from '../ai.js';
 import { EditApplier, EditStream, editKey, explainNoEdits, parseEdits } from '../edits.js';
 import { VERSION_TYPES, ROLE_LABELS, versionLabel, targetLabel } from '../model.js';
 import { resolvePreset, presetPromptMessages, assembleMessages, gatherMarkerData, describeRoute, listProfiles, CONNECTION_CURRENT, PRESET_CURRENT } from '../connection.js';
 import { formatDate, formatRelative, truncate, debounce } from '../util.js';
 import { promptTexts as regexPromptTexts, mapRawRange, outputRegexer } from '../regex.js';
+import { DEFAULT_RETRY_524, DEFAULT_RETRY_INTERRUPTED, retryCount, retryDecision } from '../retry.js';
 import { successSeconds, longestAttemptSeconds } from '../timing.js';
-
-/** Waits before retrying a failed connection (ms). */
-const RETRY_DELAYS = [3000, 10000];
-const AUTO_CONTINUE_MAX = 100;
 
 function gioSummary(status) {
     if (!status?.code) return '';
@@ -48,9 +45,6 @@ function successTotal(log) {
 function runChangeCount(run) {
     return [...(run.changes ?? []), ...(run.batchChanges ?? [])].filter((c) => !c.carried).length;
 }
-/** Waits before re-requesting a continuation that brought nothing (connection failures). */
-const STUCK_DELAYS = [5000, 15000, 30000];
-
 /** setTimeout that ends early (with GenerationCancelled) when the run is cancelled. */
 function abortableDelay(ms, signal) {
     return new Promise((resolve, reject) => {
@@ -1701,7 +1695,7 @@ export class EditorView {
             h('span.sv-muted.sv-small', null, `${run.targetIds.length}件のメッセージ · `, batchEl, appliedEl, timeEl),
             h('span.sv-progress__links', null, reasonBtn, this.followBtn)), cancelBtn);
         let received = 0;
-        let autoN = 0;
+        let retrying = null;
         let batchStarted = started;
         // Stream timeline of the current request (also for the diagnostics).
         let stats = null;
@@ -1711,17 +1705,17 @@ export class EditorView {
             appliedEl.textContent = n ? `反映 ${n}件 · ` : '';
             const sec = (t) => Math.round(t / 1000);
             timeEl.textContent = `${sec(Date.now() - started)}秒${received ? ` · 受信 ${received.toLocaleString()}文字` : ''}`;
-            if (!stats) {
-                if (autoN) phaseEl.textContent = `応答が途切れたので続きを要求しています（自動再開 ${autoN}回目）…`;
+            if (retrying) {
+                phaseEl.textContent = `${retrying.label}。${Math.max(0, Math.ceil((retrying.at - Date.now()) / 1000))}秒後に再試行します（${retrying.n}/${retrying.max}）…`;
                 return;
             }
+            if (!stats) return;
             if (stats.reasoning) reasonBtn.hidden = false;
-            if (stats.retry) phaseEl.textContent = `接続に失敗しました。${Math.max(0, Math.ceil((stats.retry.at - Date.now()) / 1000))}秒後に再試行します（${stats.retry.n}/${RETRY_DELAYS.length}）…`;
-            else if (received) phaseEl.textContent = this.liveWriting ? 'AIが修正を書いています…' : 'AIが推敲しています…';
+            if (received) phaseEl.textContent = this.liveWriting ? 'AIが修正を書いています…' : 'AIが推敲しています…';
             else if (stats.inReasoning) phaseEl.textContent = `AIが推論欄に修正を書いています…（${stats.inReasoning}件）`;
             else if (stats.reasoning) phaseEl.textContent = `AIが考えています…（推論 ${stats.reasoning.toLocaleString()}文字）`;
             else if (stats.chunks) phaseEl.textContent = 'AIが応答を始めました…';
-            else phaseEl.textContent = `${autoN ? `応答が途切れたので続きを要求しました（自動再開 ${autoN}回目）。` : ''}AIの応答を待っています…（${sec(Date.now() - stats.sentAt)}秒）`;
+            else phaseEl.textContent = `AIの応答を待っています…（${sec(Date.now() - stats.sentAt)}秒）`;
         };
         const timer = setInterval(tick, 1000);
         this.resultEl.hidden = true;
@@ -1736,16 +1730,18 @@ export class EditorView {
                 const { applier, ids } = req;
                 batchEl.textContent = run.batches.length > 1 ? `${b + 1}/${run.batches.length}回目 · ` : '';
                 received = 0;
+                this.lastText = '';
+                this.lastReasoning = '';
+                this.lastRaw = '';
                 batchStarted = Date.now();
-                // One request; on a cut-off reply (length limit, dropped connection) the
-                // continuation is requested automatically as long as each reply brings new edits.
+                // A single send. Retry decisions are made once in the outer loop.
                 const requestOnce = async (cont) => {
                     if (cont > 0 || applier.completed.size) {
                         // An automatic continuation is built again from the current settings
                         // (preset edits made meanwhile are used); the received edits stay as they are.
                         try {
                             const fresh = await this.buildRequest({ targetIds: ids, instruction: run.instruction, baseTexts: applier.rawTexts, method: run.method, part: req.part, completedTexts: this.completedContext(applier, req.part) });
-                            for (const k of ['messages', 'prepareRefinement', 'profileId', 'stream', 'presetData', 'livePreset', 'presetLive', 'responseLength', 'presetName', 'extraPayload', 'reasoningEffort', 'presetEffort', 'source', 'toolDelivery']) req[k] = fresh[k];
+                            for (const k of ['messages', 'prepareRefinement', 'profileId', 'stream', 'presetData', 'livePreset', 'presetLive', 'presetName', 'extraPayload', 'reasoningEffort', 'presetEffort', 'source', 'toolDelivery']) req[k] = fresh[k];
                             this.currentProfileId = req.profileId;
                         } catch (err) {
                             console.warn('[SceneVault] could not rebuild the request; the previous one is used', err);
@@ -1816,51 +1812,33 @@ export class EditorView {
                         tick();
                     };
                     raw = '';
-                    // A connection that failed before anything arrived (network / DNS hiccup,
-                    // 502/503) is retried a couple of times; nothing was generated, so it costs nothing.
-                    for (let attempt = 0; ; attempt++) {
-                        run.requests = (run.requests ?? 0) + 1;
-                        this.requestMeasure = {
-                            // Characters of the target text as sent (after regex).
-                            chars: req.part ? req.part.sent[1] - req.part.sent[0] : ids.reduce((n, id) => n + String(req.promptTexts?.[id] ?? applier.rawTexts[id] ?? '').length, 0),
-                            sentAt: Date.now(),
-                            batch: run.batches.length > 1 ? `${b + 1}/${run.batches.length}` : '',
-                            cont: cont > 0,
-                            // Tool Delivery's record before this request (its attempts are read after it).
-                            tdId: toolDeliveryRecord()?.id ?? 0,
-                        };
-                        try {
-                            raw = await callModel({
-                                messages, responseLength: req.responseLength, signal: this.abort.signal, profileId: req.profileId,
-                                stream: req.stream, presetData: req.presetData, livePreset: req.livePreset, extraPayload: req.extraPayload,
-                                notifyExtensions: Boolean(this.settings.notifyExtensions),
-                                onProgress: sync, prepareRefinement: req.prepareRefinement,
-                                onRefinementStatus: status => { if (this.requestMeasure) this.requestMeasure.gio = status; },
-                                stallMs: this.stallMs(),
-                            });
-                            this.logRequest(run, true, null, { out: String(raw ?? '').length, reasoning: stats.reasoning ?? 0 });
-                            break;
-                        } catch (err) {
-                            if (!(err instanceof GenerationCancelled)) this.logRequest(run, false, err, { out: stats.chars ?? 0, reasoning: stats.reasoning ?? 0 });
-                            const transient = !(err instanceof GenerationCancelled) && !stats.chunks && /HTTP 50[23]\b/.test(err.message);
-                            if (transient && attempt < RETRY_DELAYS.length) {
-                                const wait = RETRY_DELAYS[attempt];
-                                stats.retry = { at: Date.now() + wait, n: attempt + 1 };
-                                tick();
-                                try {
-                                    await abortableDelay(wait, this.abort.signal);
-                                } finally {
-                                    stats.retry = null;
-                                }
-                                stats.sentAt = Date.now();
-                                tick();
-                                continue;
-                            }
-                            // Keep the edits that came in the reasoning field, so the run can be resumed.
-                            const r = reasoningEdits();
-                            if (r) sync(r);
-                            throw err;
-                        }
+                    if (this.abort.signal.aborted) throw new GenerationCancelled();
+                    run.requests = (run.requests ?? 0) + 1;
+                    this.requestMeasure = {
+                        // Characters of the target text as sent (after regex).
+                        chars: req.part ? req.part.sent[1] - req.part.sent[0] : ids.reduce((n, id) => n + String(req.promptTexts?.[id] ?? applier.rawTexts[id] ?? '').length, 0),
+                        sentAt: Date.now(),
+                        batch: run.batches.length > 1 ? `${b + 1}/${run.batches.length}` : '',
+                        cont: cont > 0,
+                        // Tool Delivery's record before this request (its attempts are read after it).
+                        tdId: toolDeliveryRecord()?.id ?? 0,
+                    };
+                    try {
+                        raw = await callModel({
+                            messages, signal: this.abort.signal, profileId: req.profileId,
+                            stream: req.stream, presetData: req.presetData, livePreset: req.livePreset, extraPayload: req.extraPayload,
+                            notifyExtensions: Boolean(this.settings.notifyExtensions),
+                            onProgress: sync, prepareRefinement: req.prepareRefinement,
+                            onRefinementStatus: status => { if (this.requestMeasure) this.requestMeasure.gio = status; },
+                            stallMs: this.stallMs(),
+                        });
+                        this.logRequest(run, true, null, { out: String(raw ?? '').length, reasoning: stats.reasoning ?? 0 });
+                    } catch (err) {
+                        if (!(err instanceof GenerationCancelled)) this.logRequest(run, false, err, { out: stats.chars ?? 0, reasoning: stats.reasoning ?? 0 });
+                        // Keep complete edits delivered before the connection dropped.
+                        const r = reasoningEdits();
+                        if (r) sync(r);
+                        throw err;
                     }
                     if (raw === stats.reasoningText && raw) {
                         run.warnings.push('接続先が修正を本文ではなく推論欄（reasoning）で返したため、推論欄の内容を使いました。');
@@ -1893,7 +1871,7 @@ export class EditorView {
                     return legacy;
                 };
                 let legacy = null;
-                let stuck = 0;
+                const usedRetries = {};
                 for (let cont = 0; ; cont++) {
                     const before = applier.completed.size + applier.accepted.length;
                     try {
@@ -1901,34 +1879,33 @@ export class EditorView {
                         break;
                     } catch (err) {
                         const gained = applier.completed.size + applier.accepted.length > before;
-                        stuck = gained ? 0 : stuck + 1;
-                        const cut = !(err instanceof GenerationCancelled) && !/検証エラー|履歴が変更/.test(err.message)
-                            && (err.incomplete || err.name === 'StreamStalledError' || (stats?.chunks ?? 0) > 0
-                                || /HTTP 5\d\d|\b52[0-9]\b|timed? ?out|タイムアウト|ECONN|ENOTFOUND|EAI_AGAIN|fetch failed|network|接続/i.test(err.message));
-                        // Without new edits, only once a run is under way (a connection failure while
-                        // continuing), and a few times: the same request failing for good stops here.
-                        // Nothing came back at all (524, network): worth asking again a few times.
-                        const noReply = !(stats?.chunks > 0) && !err.incomplete && err.name !== 'StreamStalledError';
-                        const canRetry = gained || (noReply && applier.received.length > 0 && stuck <= STUCK_DELAYS.length);
-                        if (!cut || !canRetry || cont >= AUTO_CONTINUE_MAX || this.settings.autoContinue === false) throw err;
+                        if (this.abort.signal.aborted) throw new GenerationCancelled();
+                        const decision = retryDecision(err, this.settings, usedRetries, { chunks: stats?.chunks ?? 0, gained });
+                        if (!decision) throw err;
+                        usedRetries[decision.key] = decision.n;
                         run.autoContinues = (run.autoContinues ?? 0) + 1;
-                        autoN++;
-                        // Progress is on disk before the next request.
+                        // Save accepted edits before another send. A cancellation during
+                        // the save or delay prevents the resend.
                         try {
                             await this.session.setPendingRun(run);
                         } catch (e) {
                             console.error('[SceneVault] could not save progress', e);
                         }
-                        // Closes the dropped request (SillyTavern may keep it open).
-                        if (!err.incomplete && !routeIsAbortable(this.currentProfileId)) requestStop();
                         const old = this.abort;
+                        if (old.signal.aborted) throw new GenerationCancelled();
+                        if (!err.incomplete && !routeIsAbortable(this.currentProfileId)) requestStop();
+                        if (old.signal.aborted) throw new GenerationCancelled();
                         this.abort = new AbortController();
                         old.abort();
-                        console.info(`[SceneVault] reply cut off (${err.message}); continuing automatically (${autoN})`);
+                        retrying = { ...decision, at: Date.now() + decision.delay };
                         stats = null;
                         received = 0;
                         tick();
-                        await abortableDelay(gained ? 1000 : STUCK_DELAYS[stuck - 1], this.abort.signal);
+                        try {
+                            await abortableDelay(decision.delay, this.abort.signal);
+                        } finally {
+                            retrying = null;
+                        }
                     }
                 }
 
@@ -2162,7 +2139,7 @@ export class EditorView {
                 }) : null,
             ),
             h('p.sv-muted.sv-small', null, n || run.batchIndex > 0
-                ? '再開すると、同じ内容と受信済みの修正をAIに送り、その続きだけを出力させます。'
+                ? '再開すると、同じ内容と反映済みの箇所の位置をAIに伝え、その続きだけを出力させます。'
                 : '「もう一度実行」は同じ内容を最初から送り直します。保存した応答に修正が見つかれば、シーンを開いたときに自動で取り込みます。'),
         ].filter(Boolean));
     }
@@ -2362,7 +2339,6 @@ export class EditorView {
         };
         const bodies = [];
         const { taskText, history } = buildPrompt({ ...input, mapBody: text => { bodies.push(text); return text; } });
-        const responseLength = pickResponseLength(Number(this.settings.responseLength) || 0);
         const profileId = this.activeProfileId();
         const ctx = globalThis.SillyTavern.getContext();
         // A profile's api is a connection name (openai, claude, koboldcpp, ooba…), mapped to its API type by SillyTavern.
@@ -2392,7 +2368,7 @@ export class EditorView {
         const extraPayload = await reasoningPayload(effort, { source, includeBody });
         // Reply through the tool-delivery extension's write_reply (Chat Completion only).
         const toolDelivery = usesChatCompletion && Boolean(toolDeliveryMark());
-        return { part: sentPart, messages, prepareRefinement, profileId, stream, presetData, responseLength, presetName: preset?.name ?? null, toolDelivery, promptTexts: regex.texts, regexChanged: regex.changedIds.length, extraPayload, reasoningEffort: effort, presetEffort, source, presetLive: Boolean(preset?.live), livePreset: Boolean(preset?.live) && (!profileId || source === ctx.chatCompletionSettings?.chat_completion_source) };
+        return { part: sentPart, messages, prepareRefinement, profileId, stream, presetData, presetName: preset?.name ?? null, toolDelivery, promptTexts: regex.texts, regexChanged: regex.changedIds.length, extraPayload, reasoningEffort: effort, presetEffort, source, presetLive: Boolean(preset?.live), livePreset: Boolean(preset?.live) && (!profileId || source === ctx.chatCompletionSettings?.chat_completion_source) };
     }
 
     /** Shows the messages that would be sent for the current settings. */
@@ -2548,7 +2524,7 @@ export class EditorView {
             `API: ${ctx.mainApi ?? '?'} / source: ${cc.chat_completion_source ?? '?'} / model: ${(() => { try { return ctx.getChatCompletionModel?.(cc) ?? '?'; } catch { return '?'; } })()}`,
             `reverse proxy: ${cc.reverse_proxy ? 'yes' : 'no'} / post-processing: ${cc.custom_prompt_post_processing || 'none'}`,
             `profile: ${req.profileId ? 'yes' : 'no'} / preset: ${req.presetName ?? 'none'} / layout: ${this.settings.promptLayout || 'standard'}`,
-            `batch: ${this.batchBudget() || 'none'} chars / scene format: ${this.settings.sceneFormat || 'history'} / regex: ${this.settings.applyRegex === false ? 'off' : `on (${req.regexChanged ?? 0} msgs changed)`} / stream: ${req.stream ? 'on' : 'off'} / response length: ${req.responseLength ?? 'preset'} / notify extensions: ${this.settings.notifyExtensions ? 'on' : 'off'}`,
+            `batch: ${this.batchBudget() || 'none'} chars / scene format: ${this.settings.sceneFormat || 'history'} / regex: ${this.settings.applyRegex === false ? 'off' : `on (${req.regexChanged ?? 0} msgs changed)`} / stream: ${req.stream ? 'on' : 'off'} / response limit: preset / 524 retries: ${retryCount(this.settings.retry524, DEFAULT_RETRY_524)} / interruption retries: ${retryCount(this.settings.retryInterrupted, this.settings.autoContinue === false ? 0 : DEFAULT_RETRY_INTERRUPTED)} / notify extensions: ${this.settings.notifyExtensions ? 'on' : 'off'}`,
             `tool delivery: ${req.toolDelivery ? `on (Tool Delivery ${globalThis.ToolDelivery?.version ?? '?'})` : 'off'}`,
             `messages: ${(req.messages ?? []).map((m) => `${m.role}(${m.content.length})`).join(' → ')}`,
             `error: ${r.message}`,

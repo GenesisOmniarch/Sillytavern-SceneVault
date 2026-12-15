@@ -8,6 +8,7 @@
 import { SETTINGS_KEY } from './src/util.js';
 import { SceneStore, ServerFileBackend, BrowserBackend } from './src/storage.js';
 import { createSceneFromChat, isToolCallRecord } from './src/model.js';
+import { DEFAULT_RETRY_524, DEFAULT_RETRY_INTERRUPTED, MAX_RETRIES, retryCount } from './src/retry.js';
 import { DEFAULT_SYSTEM_PROMPT, DEFAULT_AUTO_GUIDE } from './src/ai.js';
 import { SceneVaultApp } from './src/ui/app.js';
 import { ChatSelection } from './src/ui/selection.js';
@@ -15,18 +16,18 @@ import { h, icon, toast, openDialog, tagInput, applyThemeClass } from './src/ui/
 import { formatDate, parseTags, truncate } from './src/util.js';
 import { listProfiles, listPresetNames, PRESET_CURRENT, PRESET_NONE, CONNECTION_CURRENT } from './src/connection.js';
 
-const VERSION = '1.9.26';
+const VERSION = '1.9.27';
 
 const DEFAULT_SETTINGS = Object.freeze({
     storage: 'server',
     theme: 'auto',
-    responseLength: 0,
     connectionProfile: '__current__',
     preset: '__current__',
     promptLayout: 'standard',
     stream: 'on',
     notifyExtensions: false,
-    autoContinue: true,
+    retry524: DEFAULT_RETRY_524,
+    retryInterrupted: DEFAULT_RETRY_INTERRUPTED,
     applyRegex: true,
     sceneFormat: 'history',
     batchChars: 0,
@@ -53,6 +54,9 @@ function settings() {
     const ext = ctx().extensionSettings;
     if (!ext[SETTINGS_KEY]) ext[SETTINGS_KEY] = {};
     const s = ext[SETTINGS_KEY];
+    if (s.retryInterrupted === undefined && s.autoContinue === false) s.retryInterrupted = 0;
+    delete s.autoContinue;
+    delete s.responseLength;
     for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
         if (s[k] === undefined) s[k] = Array.isArray(v) ? [...v] : v;
     }
@@ -62,8 +66,7 @@ function settings() {
         if (s.batchChars === 4000) s.batchChars = 0;
         s.batchDefaultMigrated = true;
     }
-    // v1.5: streaming became the default (long refinements time out without it,
-    // e.g. Cloudflare's 100 s limit). Move the old default "auto" to "on" once.
+    // v1.5: streaming became the default. Move the old default "auto" to "on" once.
     if (!s.streamDefaultMigrated) {
         if (s.stream === 'auto') s.stream = 'on';
         s.streamDefaultMigrated = true;
@@ -329,11 +332,17 @@ function addSettingsPanel() {
         // The open editor shows how the scene (or what is left of a stopped run) will be split.
         state.app?.editor?.updateRefineControls?.();
     });
-    const lenInput = h('input.text_pole', { type: 'number', min: 0, step: 256, value: s.responseLength });
-    lenInput.addEventListener('change', () => {
-        s.responseLength = Math.max(0, parseInt(lenInput.value, 10) || 0);
-        saveSettings();
-    });
+    const retryInput = (key, fallback) => {
+        const input = h('input.text_pole', { id: `sv_${key}`, type: 'number', min: 0, max: MAX_RETRIES, step: 1, value: retryCount(s[key], fallback) });
+        input.addEventListener('change', () => {
+            s[key] = retryCount(input.value, fallback);
+            input.value = s[key];
+            saveSettings();
+        });
+        return input;
+    };
+    const retry524Input = retryInput('retry524', DEFAULT_RETRY_524);
+    const retryInterruptedInput = retryInput('retryInterrupted', DEFAULT_RETRY_INTERRUPTED);
     // Connection profile + preset (lists are refreshed whenever opened).
     const profileSel = h('select.text_pole');
     const presetSel = h('select.text_pole');
@@ -397,12 +406,6 @@ function addSettingsPanel() {
         s.notifyExtensions = notifyBox.checked;
         saveSettings();
     });
-    const contBox = h('input', { type: 'checkbox' });
-    contBox.checked = s.autoContinue !== false;
-    contBox.addEventListener('change', () => {
-        s.autoContinue = contBox.checked;
-        saveSettings();
-    });
     streamSel.addEventListener('change', () => {
         s.stream = streamSel.value;
         saveSettings();
@@ -453,15 +456,14 @@ function addSettingsPanel() {
                 field('推敲に使うプリセット', presetSel, '通常のチャットと同じく、プリセットの有効なプロンプトを順番どおりに送ります。キャラクター説明・性格・シナリオ・ペルソナの欄はシーンのキャラクターの内容で埋まります。「現在のプリセット」はプロファイル選択時、そのプロファイルのプリセットになります。'),
                 field('シーンの送り方', formatSel, '推敲対象の本文はアシスタント、推敲指示はユーザーとして送ります。「チャット履歴形式」では文脈の元の役割を維持し、「まとめて送る」では対象と文脈を分けます。保存したシーンの役割は変更しません。'),
                 field('プロンプトの並び', layoutSel, '「通常チャットと同じ」: シーンの後に推敲依頼（ユーザーメッセージ）を入れ、その後ろに履歴後のプロンプトが続きます。「必ず最後」: 推敲依頼を最後のユーザーメッセージにします。編集画面の「送信内容を確認」で実際の内容を確認できます。'),
-                field('ストリーミング', streamSel, '推敲ではシーン全体を書き直すため応答が長く、ストリーミングなしでは途中の中継サーバー（Cloudflare など）が約100秒でタイムアウトすることがあります（エラー 524）。接続先がストリーミングに対応していない場合だけオフにしてください。'),
-                h('label.checkbox_label', null, contBox, h('span', null, '応答が途切れたら自動で続きを要求する')),
-                h('small.sv-st-hint', null, '応答が長く、応答トークン数の上限や接続切れで途中で終わった場合に、受信済みの修正を保存したうえで、その続きだけを自動で出力させます（新しい修正が届かなくなったら止まります）。「中断」ボタンで止めた場合は自動では再開しません。'),
+                field('ストリーミング', streamSel, '対応する接続先では応答を順次受信します。タイムアウトの制限時間は接続先や中継サーバーの設定によって異なります。'),
+                field('HTTP 524 の自動再試行回数（0 = オフ）', retry524Input, '各分割の初回送信を除いた追加の回数です。524 が返れば応答が一度も届いていない場合も再試行します。既に受信した修正は保持します。'),
+                field('その他の中断時の自動再試行回数（0 = オフ）', retryInterruptedInput, '接続切れ・一時的なサーバーエラー・途中で終わった応答が対象です。各分割の追加回数です。再送は追加の待ち時間や費用がかかる場合があります。「中断」ボタンで止めた場合は再試行しません。'),
                 h('label.checkbox_label', null, regexBox, h('span', null, '正規表現（Regex 拡張機能）を適用する')),
                 h('small.sv-st-hint', null, '通常のチャットと同じく、「送信プロンプトのみ」の正規表現を各メッセージに適用してから送ります。正規表現で取り除いた部分（ステータス欄など）は、推敲後の本文に自動で戻されます。AIが書いた修正文には、通常のチャットでユーザー入力・AIの出力に掛かる正規表現（「…のみ」の指定がないもの）を、ユーザーのメッセージには入力用、それ以外には出力用として適用します。'),
                 h('label.checkbox_label', null, notifyBox, h('span', null, '他の拡張機能にリクエストを渡す（上級者向け）')),
                 h('small.sv-st-hint', null, '送信内容を書き換える拡張機能を通常チャットで使っている場合だけオンにしてください。オフの方が SillyTavern や他の拡張機能への影響がありません。'),
-                field('一度に推敲する量（文字数の目安、0 = 分割しない）', batchInput, '通常は 0（分割しない）のままで構いません。推敲対象がこれより長いときは、メッセージ単位で何回かに分けて送ります。1件のメッセージがこれより長いときは、そのメッセージを改行（長い行は文末）の位置で分け、1回に1つの部分だけを推敲させます。推敲が途中で止まったあとで変えた場合は、受信済みの修正を残し、残りの部分を新しい値で分け直して続きを送ります。結果は1つのバージョンにまとめます。シーン全体を毎回文脈として送るため、分けるほど入力トークン（料金）が増えます。AIが書き始めるまでに時間がかかりすぎて「524」になる場合だけ使ってください。'),
-                field('応答トークン数（0 = プリセット／SillyTavern の設定に従う）', lenInput, 'SceneVault 側では上限を設けません。0 以外を入れたときだけその値を使います。'),
+                field('一度に推敲する量（文字数の目安、0 = 分割しない）', batchInput, '通常は 0（分割しない）のままで構いません。推敲対象がこれより長いときは、メッセージ単位で何回かに分けて送ります。1件のメッセージがこれより長いときは、そのメッセージを改行（長い行は文末）の位置で分け、1回に1つの部分だけを推敲させます。推敲が途中で止まったあとで変えた場合は、受信済みの修正を残し、残りの部分を新しい値で分け直して続きを送ります。結果は1つのバージョンにまとめます。シーン全体を毎回文脈として送るため、分けるほど入力トークン（料金）が増えます。タイムアウトや応答上限が続く場合は、分割量を小さくする方法もあります。'),
                 field('推敲の方針（空欄 = 既定）', promptArea, '最後のユーザーメッセージ内に含めて送ります。出力形式の指定は自動で付加されます。'),
                 field('「自動改善」の方針（空欄 = 既定）', guideArea),
                 resetBtn,
