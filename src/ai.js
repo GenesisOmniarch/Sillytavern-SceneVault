@@ -754,16 +754,19 @@ export function streamingDefault() {
 export function makeRefinementBridge({ bodies, messages, compose }) {
     // SETTINGS_READY listeners can mutate a request array in place.
     const original = messages.map(({ role, content }) => ({ role, content }));
-    return (source, wire) => {
+    return (source, wire, onStatus = () => {}) => {
         const api = globalThis.GeminiInputObfuscatorJA;
-        if (typeof api?.prepareSceneVault !== 'function' || !Array.isArray(wire)
-            || wire.length < original.length
-            || original.some((m, i) => m.role !== wire[i]?.role || m.content !== wire[i]?.content)) return null;
-        const prep = api.prepareSceneVault({ source, bodies, messages: wire });
-        if (!prep) return null;
+        const skip = code => { onStatus({ code }); return null; };
+        if (typeof api?.prepareSceneVault !== 'function') return skip('not_loaded');
+        if (!Array.isArray(wire) || wire.length < original.length
+            || original.some((m, i) => m.role !== wire[i]?.role || m.content !== wire[i]?.content)) return skip('payload_changed');
+        let status;
+        const prep = api.prepareSceneVault({ source, bodies, messages: wire, onStatus: detail => { status = detail; } });
+        if (!prep) return skip(status?.code ?? 'skipped');
         let i = 0;
         const next = compose(text => prep.bodies[i++] ?? text);
-        if (next.length !== original.length) return null;
+        if (next.length !== original.length || original.every((m, j) => m.content === next[j].content)) return skip('no_insertions');
+        onStatus({ code: 'applied', ...(Number.isSafeInteger(status?.inserted) ? { inserted: status.inserted } : {}) });
         return { restoreText: prep.restoreText, messages: wire.map((m, j) =>
             j < next.length && next[j].content !== m.content ? { ...m, content: next[j].content } : m) };
     };
@@ -800,7 +803,7 @@ function refinementProfileSource(ctx, service, profileId, overrides) {
  * @param {(text: string, info: {reasoning: number}) => void} [p.onProgress]
  * @param {number} [p.stallMs]  stream: fail when no data arrives for this long
  */
-export async function callModel({ messages, responseLength, signal, profileId = null, stream = false, presetData = null, livePreset = false, notifyExtensions = false, onProgress, stallMs = 0, extraPayload = {}, prepareRefinement }) {
+export async function callModel({ messages, responseLength, signal, profileId = null, stream = false, presetData = null, livePreset = false, notifyExtensions = false, onProgress, stallMs = 0, extraPayload = {}, prepareRefinement, onRefinementStatus }) {
     const ctx = globalThis.SillyTavern?.getContext?.();
     if (!ctx) throw new Error('SillyTavern のコンテキストが取得できません');
     const length = responseLength && responseLength > 0 ? responseLength : null;
@@ -810,6 +813,14 @@ export async function callModel({ messages, responseLength, signal, profileId = 
         return new Error(describeError(err), { cause: err });
     };
 
+    const prepare = (source, wire, compatible) => {
+        if (!prepareRefinement) return null;
+        if (!compatible || !source) {
+            onRefinementStatus?.({ code: compatible ? 'route' : 'format' });
+            return null;
+        }
+        return prepareRefinement(source, wire, onRefinementStatus);
+    };
     // 1) Connection Manager profile
     if (profileId) {
         const svc = ctx.ConnectionManagerRequestService;
@@ -822,7 +833,7 @@ export async function callModel({ messages, responseLength, signal, profileId = 
             const compatible = !Object.hasOwn(extra, 'messages') && extra.json_schema == null
                 && (!extra.response_format?.type || extra.response_format.type === 'text');
             const source = compatible && prepareRefinement ? refinementProfileSource(ctx, svc, profileId, extra) : null;
-            const prep = source ? prepareRefinement(source, messages) : null;
+            const prep = prepare(source, messages, compatible);
             const result = await svc.sendRequest(profileId, prep?.messages ?? messages, length ?? undefined, { stream, signal, extractData: stream, includePreset: true }, extra);
             return await readStream(result, signal, onProgress, stallMs, Boolean(delivery), prep?.restoreText);
         } catch (err) {
@@ -848,8 +859,7 @@ export async function callModel({ messages, responseLength, signal, profileId = 
             if (notifyExtensions && types?.CHAT_COMPLETION_SETTINGS_READY) await ctx.eventSource?.emit?.(types.CHAT_COMPLETION_SETTINGS_READY, payload);
             if (signal?.aborted) throw new GenerationCancelled();
             const compatible = payload.json_schema == null && (!payload.response_format?.type || payload.response_format.type === 'text');
-            const prep = compatible && payload.chat_completion_source
-                ? prepareRefinement?.(payload.chat_completion_source, payload.messages) : null;
+            const prep = prepare(payload.chat_completion_source, payload.messages, compatible);
             const result = await ccs.sendRequest(prep ? { ...payload, messages: prep.messages } : payload, false, signal);
             return await readStream(result, signal, onProgress, stallMs, Boolean(delivery), prep?.restoreText);
         } catch (err) {
@@ -859,6 +869,7 @@ export async function callModel({ messages, responseLength, signal, profileId = 
 
     // 3) Anything else: generateRaw.
     if (typeof ctx.generateRaw !== 'function') throw new Error('SillyTavern の生成APIが見つかりません');
+    if (prepareRefinement) onRefinementStatus?.({ code: 'route' });
     const fn = ctx.generateRaw;
     const request = fn.length < 2
         ? fn({ prompt: messages, systemPrompt: '', responseLength: length, trimNames: false })

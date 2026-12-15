@@ -17,6 +17,19 @@ import { successSeconds, longestAttemptSeconds } from '../timing.js';
 const RETRY_DELAYS = [3000, 10000];
 const AUTO_CONTINUE_MAX = 100;
 
+function gioSummary(status) {
+    if (!status?.code) return '';
+    if (status.code === 'applied') return 'GIO: 適用' + (Number.isSafeInteger(status.inserted) ? `（${status.inserted.toLocaleString()}字挿入）` : '');
+    const reasons = {
+        not_loaded: '拡張未読み込みまたは未対応版', route: '接続先が不明または対象外の送信経路',
+        format: '構造化出力または対応外の形式', payload_changed: '送信前に別の拡張等が内容を変更',
+        disabled: '拡張が無効', source_unknown: '接続先不明', source_excluded: 'GIOの接続先フィルター対象外',
+        no_body: '対象の本文なし', collision: '元の文字を保護するため見送り', no_candidate: '使用できる文字が未選択',
+        no_insertions: '適用範囲・間隔・除外の設定で挿入箇所なし', skipped: 'GIO側で見送り',
+    };
+    return `GIO: 未適用（${reasons[status.code] ?? '理由不明'}）`;
+}
+
 /** Tool Delivery's record of SceneVault's last request (0.5.4+), or null. */
 function toolDeliveryRecord() {
     try {
@@ -875,6 +888,7 @@ export class EditorView {
             `入力 ${m.chars.toLocaleString()}文字`,
             m.out != null ? `出力 ${m.out.toLocaleString()}文字` : '',
             m.reasoning != null ? `推論 ${m.reasoning.toLocaleString()}文字` : '',
+            gioSummary(m.gio),
             m.ok ? `${m.seconds}秒` : `送信から約${m.seconds}秒後に失敗`,
             formatDate(m.at),
         ].filter(Boolean).join(' · ');
@@ -1820,6 +1834,7 @@ export class EditorView {
                                 stream: req.stream, presetData: req.presetData, livePreset: req.livePreset, extraPayload: req.extraPayload,
                                 notifyExtensions: Boolean(this.settings.notifyExtensions),
                                 onProgress: sync, prepareRefinement: req.prepareRefinement,
+                                onRefinementStatus: status => { if (this.requestMeasure) this.requestMeasure.gio = status; },
                                 stallMs: this.stallMs(),
                             });
                             this.logRequest(run, true, null, { out: String(raw ?? '').length, reasoning: stats.reasoning ?? 0 });
@@ -2169,6 +2184,7 @@ export class EditorView {
         const entry = { at: Date.now(), chars: m.chars, seconds: ok ? successSeconds(total, retry) : longestAttemptSeconds(total, retry), ok };
         if (m.batch) entry.batch = m.batch;
         if (m.cont) entry.cont = true;
+        if (m.gio) entry.gio = m.gio;
         // What the AI wrote: the answer and its reasoning (characters).
         if (sizes) {
             entry.out = sizes.out ?? 0;
@@ -2193,7 +2209,7 @@ export class EditorView {
             `${e.batch ? `分割 ${e.batch}` : `${i + 1}回目`}${e.cont ? '（自動の続き）' : ''} · ${formatDate(e.at)} · 入力 ${e.chars.toLocaleString()}文字`
             + (e.out != null ? ` · 出力 ${e.out.toLocaleString()}文字` : '')
             + (e.reasoning != null ? ` · 推論 ${e.reasoning.toLocaleString()}文字` : '')
-            + ` · ${e.seconds}秒`);
+            + ` · ${e.seconds}秒` + (e.gio ? ` · ${gioSummary(e.gio)}` : ''));
         if (log?.length) {
             return h('details.sv-ver__details', v.open ? { open: true } : null,
                 h('summary', null, `成功した依頼の記録（${log.length}回・${successTotal(log)}秒）`),
@@ -2380,6 +2396,7 @@ export class EditorView {
                     req.presetName ? ` · プリセット「${req.presetName}」${req.presetLive ? '（SillyTavern で開いている現在の内容）' : '（保存済みの内容）'}` : ' · プリセットなし',
                     req.presetEffort ? ` · 推論の強さ（プリセット）: ${req.presetEffort}${req.source === 'custom' && req.reasoningEffort ? ` → reasoning_effort: ${req.reasoningEffort} を送信` : ''}` : '',
                     req.toolDelivery ? ' · Tool Delivery 拡張の write_reply で受け取り（Function calling が有効な接続のみ）' : ''),
+                h('p.sv-muted.sv-small', null, 'ここは変換前のプレビューです。AI推敲でGIOが適用されたかは、実行後に「前回の依頼」で確認できます。'),
                 ...req.messages.map((m) => h('details.sv-preview-req__msg', null,
                     h('summary', null, h('span.sv-badge', null, m.role), ` ${truncate(m.content.replace(/\s+/g, ' '), 80)}`),
                     h('pre.sv-preview-req__text', null, m.content))),

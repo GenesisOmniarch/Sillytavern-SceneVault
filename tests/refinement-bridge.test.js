@@ -51,3 +51,46 @@ test('refinement restores each streamed update and keeps the caller messages unc
     assert.equal(answer, '<before>春の朝</before>');
     assert.deepEqual(messages, [message('春の朝')]);
 });
+
+test('resumed send reports applied and never rewrites already accepted edits', async t => {
+    const original = [message('春の朝')];
+    const prior = { role: 'assistant', content: '<edit>確定済みの編集</edit>' };
+    const continuation = message('同じ形式で続きを出力');
+    const messages = [...original, prior, continuation];
+    globalThis.GeminiInputObfuscatorJA = {
+        prepareSceneVault({ bodies, onStatus }) {
+            onStatus({ code: 'applied', inserted: 1 });
+            return { bodies: bodies.map(s => s.replace('春の', '春#の')), restoreText: s => s.replaceAll('#', '') };
+        },
+    };
+    let sent;
+    globalThis.SillyTavern = { getContext: () => ({
+        mainApi: 'openai', onlineStatus: 'online', chatCompletionSettings: {},
+        getChatCompletionModel: () => 'test',
+        ChatCompletionService: {
+            presetToGeneratePayload: async (_p, _o, payload) => ({ ...payload, chat_completion_source: 'makersuite' }),
+            sendRequest: async payload => { sent = payload; return '<before>春#の朝</before>'; },
+        },
+    }) };
+    t.after(() => { delete globalThis.GeminiInputObfuscatorJA; delete globalThis.SillyTavern; });
+    const seen = [];
+    const result = await callModel({ messages, prepareRefinement: bridge(original), onRefinementStatus: x => seen.push(x) });
+    assert.deepEqual(seen, [{ code: 'applied', inserted: 1 }]);
+    assert.equal(result, '<before>春の朝</before>');
+    assert.deepEqual(sent.messages, [message('春#の朝'), prior, continuation]);
+    assert.equal(sent.gio, undefined);
+});
+
+test('diagnostics distinguish an unloaded bridge, a changed payload, and a provider excluded by GIO', t => {
+    const messages = [message('春の朝')];
+    const status = [];
+    const report = detail => status.push(detail);
+    const prepare = bridge(messages);
+    delete globalThis.GeminiInputObfuscatorJA;
+    t.after(() => { delete globalThis.GeminiInputObfuscatorJA; });
+    assert.equal(prepare('makersuite', messages, report), null);
+    globalThis.GeminiInputObfuscatorJA = { prepareSceneVault: ({ onStatus }) => { onStatus({ code: 'source_excluded' }); return null; } };
+    assert.equal(prepare('makersuite', [message('変更された内容')], report), null);
+    assert.equal(prepare('openrouter', messages, report), null);
+    assert.deepEqual(status, [{ code: 'not_loaded' }, { code: 'payload_changed' }, { code: 'source_excluded' }]);
+});
